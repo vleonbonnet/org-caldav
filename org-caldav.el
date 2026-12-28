@@ -259,6 +259,12 @@ include headings from Org entries."
   "Number of times trying to retrieve/put events."
   :type 'integer)
 
+(defcustom org-caldav-request-timeout 15
+  "Seconds to wait for the answer to a request, or nil to wait forever.
+A request left without an answer signals `org-caldav-no-answer', and
+ends the sync it belongs to.  This does not apply with OAuth2."
+  :type '(choice (number :tag "Seconds") (const :tag "Wait forever" nil)))
+
 (defcustom org-caldav-calendar-preamble
   "BEGIN:VCALENDAR\nPRODID:-//emacs//org-caldav//EN\nVERSION:2.0\nCALSCALE:GREGORIAN\n"
   "Preamble used for iCalendar events.
@@ -432,6 +438,12 @@ Contains an alist with entries
 
 with status = {new,changed,deleted}-in-{org,cal}
 and  action = {org->cal, cal->org, error:org->cal, error:cal->org}.")
+
+(define-error 'org-caldav-no-answer "No answer from the CalDAV server")
+
+(defvar org-caldav--unanswered nil
+  "During a sync, a list whose car is non-nil once a request got no answer.
+Nil outside of a sync.")
 
 (defvar org-caldav-empty-calendar nil
   "Flag if we have an empty calendar in the beginning.")
@@ -617,11 +629,31 @@ This will switch to OAuth2 if necessary."
        (org-caldav-retrieve-oauth2-token org-caldav-url org-caldav-calendar-id)
        url request-method request-data
        extra-headers)
+    ;; Callers retry or skip a failed request, each time waiting again.
+    (when (car org-caldav--unanswered)
+      (signal 'org-caldav-no-answer (list url)))
     (let ((url-request-method request-method)
 	  (url-request-data request-data)
 	  (url-request-extra-headers extra-headers)
 	  (url-show-status nil))
-      (url-retrieve-synchronously url))))
+      (or (url-retrieve-synchronously url nil nil org-caldav-request-timeout)
+	  (progn
+	    (org-caldav--drop-request url)
+	    (when org-caldav--unanswered
+	      (setcar org-caldav--unanswered t))
+	    (signal 'org-caldav-no-answer (list url)))))))
+
+(defun org-caldav--drop-request (url)
+  "Close the connections still waiting for URL, and kill their buffers."
+  (dolist (buffer (buffer-list))
+    (when (and (string-prefix-p " *http " (buffer-name buffer))
+	       (when-let* ((object (buffer-local-value 'url-current-object buffer)))
+		 (equal (url-recreate-url object) url)))
+      (when-let* ((process (get-buffer-process buffer)))
+	(set-process-sentinel process #'ignore)
+	(delete-process process))
+      (let (kill-buffer-query-functions)
+	(kill-buffer buffer)))))
 
 (defun org-caldav-namespace-bug-workaround (buffer)
   "Workaraound for Emacs bug #23440 on Emacs version <26.
@@ -956,13 +988,16 @@ Will switch to OAuth2 if necessary."
 (defun org-caldav-delete-event (uid)
   "Delete event UID from calendar.
 Returns t on success and nil if an error occurs.  The error will
-be caught and a message displayed instead."
+be caught and a message displayed instead, except when the server
+does not answer."
   (org-caldav-debug-print 1 (format "Deleting event UID %s." uid))
   (condition-case err
       (progn
 	(org-caldav-url-dav-delete-file
 	 (concat (org-caldav-events-url) uid org-caldav-uuid-extension))
 	t)
+    ;; Taken for deleted, the event would come back as a new one.
+    (org-caldav-no-answer (signal (car err) (cdr err)))
     (error
      (progn
        (message "Could not delete URI %s." uid)
@@ -1172,7 +1207,8 @@ If CALENDAR is not provided, the default values will be used.
 If RESUME is non-nil, try to resume."
   (setq org-caldav-empty-calendar nil)
   (setq org-caldav-previous-calendar calendar)
-  (let (calkeys calvalues)
+  (let ((org-caldav--unanswered (list nil))
+	calkeys calvalues)
     ;; Extrace keys and values from 'calendar' for progv binding.
     (dolist (i (number-sequence 0 (1- (length calendar)) 2))
       (setq calkeys (append calkeys (list (nth i calendar)))
