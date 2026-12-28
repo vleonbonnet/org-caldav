@@ -47,6 +47,8 @@
 
 (declare-function oauth2-url-retrieve-synchronously "ext:oauth2" (&rest args))
 (declare-function oauth2-auth-and-store "ext:oauth2" (&rest args))
+(defvar org-agenda-skip-function-global)
+(defvar org-inlinetask-min-level)
 
 (defgroup org-caldav nil
   "Sync org files with external calendar through CalDAV."
@@ -445,6 +447,12 @@ and  action = {org->cal, cal->org, error:org->cal, error:cal->org}.")
   "During a sync, a list whose car is non-nil once a request got no answer.
 Nil outside of a sync.")
 
+(defvar org-caldav--entries nil
+  "During a sync, the value of `org-caldav--read-entries'.")
+
+(defvar org-caldav--sync-start-time nil
+  "Time at which the current sync started, or nil outside of a sync.")
+
 (defvar org-caldav-empty-calendar nil
   "Flag if we have an empty calendar in the beginning.")
 
@@ -624,11 +632,13 @@ This will switch to OAuth2 if necessary."
 (defun org-caldav--url-retrieve-synchronously-intern
     (url &optional request-method request-data extra-headers)
   "Internal helper function for `org-caldav-url-retrieve-synchronously'."
-  (if (org-caldav-use-oauth2)
-      (oauth2-url-retrieve-synchronously
-       (org-caldav-retrieve-oauth2-token org-caldav-url org-caldav-calendar-id)
-       url request-method request-data
-       extra-headers)
+  (cond
+   ((org-caldav-use-oauth2)
+    (oauth2-url-retrieve-synchronously
+     (org-caldav-retrieve-oauth2-token org-caldav-url org-caldav-calendar-id)
+     url request-method request-data
+     extra-headers))
+   (t
     ;; Callers retry or skip a failed request, each time waiting again.
     (when (car org-caldav--unanswered)
       (signal 'org-caldav-no-answer (list url)))
@@ -641,7 +651,7 @@ This will switch to OAuth2 if necessary."
 	    (org-caldav--drop-request url)
 	    (when org-caldav--unanswered
 	      (setcar org-caldav--unanswered t))
-	    (signal 'org-caldav-no-answer (list url)))))))
+	    (signal 'org-caldav-no-answer (list url))))))))
 
 (defun org-caldav--drop-request (url)
   "Close the connections still waiting for URL, and kill their buffers."
@@ -750,8 +760,9 @@ Also sets `org-caldav-empty-calendar' if calendar is empty."
 (defun org-caldav-get-event-etag-list ()
   "Return list of events with associated etag from remote calendar.
 Return list with elements (uid . etag)."
-  (if org-caldav-empty-calendar
-      nil
+  (cond
+   (org-caldav-empty-calendar nil)
+   (t
     (let ((output (org-caldav-url-dav-get-properties
 		   (org-caldav-events-url) "getetag")))
       (cond
@@ -766,14 +777,13 @@ Return list with elements (uid . etag)."
        ((and (= (length output) 1)
 	     (stringp (car-safe (car output))))
 	(let ((status (plist-get (cdar output) 'DAV:status)))
-	  (if (eq status 200)
-	      ;; This is an empty directory
-	      'empty
+	  ;; Otherwise the calendar is empty.
+	  (unless (eq status 200)
 	    (if status
 		(error "Error while getting eventlist from %s. Got status code: %d."
 		       (org-caldav-events-url) status)
 	      (error "Error while getting eventlist from %s."
-		     (org-caldav-events-url))))))))))
+		     (org-caldav-events-url)))))))))))
 
 (defun org-caldav-get-event (uid &optional with-headers)
   "Get event with UID from calendar.
@@ -1083,10 +1093,13 @@ Are you really sure? ")))
     ;; Mark events deleted in Org (but not imported events skipped
     ;; from the ICS export — those still exist in the org file).
     (dolist (cur (org-caldav-filter-events nil))
-      (let* ((marker (org-id-find (car cur) t))
-	     (imported (when marker
-			 (prog1 (org-entry-get marker "ICAL_EVENT")
-			   (when (markerp marker) (set-marker marker nil))))))
+      (let* ((entry (gethash (car cur) (org-caldav--entries)))
+	     ;; An event refiled to a file that is not synced.
+	     (marker (unless entry (org-id-find (car cur) t)))
+	     (imported (or (nth 1 entry)
+			   (when marker
+			     (prog1 (org-entry-get marker "ICAL_EVENT")
+			       (when (markerp marker) (set-marker marker nil)))))))
 	(if imported
 	    (progn
 	      (org-caldav-debug-print
@@ -1207,121 +1220,227 @@ If CALENDAR is not provided, the default values will be used.
 If RESUME is non-nil, try to resume."
   (setq org-caldav-empty-calendar nil)
   (setq org-caldav-previous-calendar calendar)
-  (let ((org-caldav--unanswered (list nil))
-	calkeys calvalues)
-    ;; Extrace keys and values from 'calendar' for progv binding.
-    (dolist (i (number-sequence 0 (1- (length calendar)) 2))
-      (setq calkeys (append calkeys (list (nth i calendar)))
-	    calvalues (append calvalues (list (nth (1+ i) calendar)))))
-    (cl-progv (mapcar 'org-caldav-var-for-key calkeys) calvalues
-      (when (org-caldav-sync-do-org->cal)
-	(let ((files-for-sync (org-caldav-get-org-files-for-sync)))
-	  (dolist (filename files-for-sync)
-	    (when (not (file-exists-p filename))
-	      (if (yes-or-no-p (format "File %s does not exist, create it?" filename))
-		  (write-region "" nil filename)
-		(user-error "File %s does not exist" filename))))
-	  ;; prevent https://github.com/dengste/org-caldav/issues/230
-	  (org-id-update-id-locations files-for-sync t)))
-      ;; Check if we need to do OAuth2
-      (when (org-caldav-use-oauth2)
-	;; We need to do oauth2. Check if it is available.
-	(org-caldav-check-oauth2 org-caldav-url)
-	;; Retrieve token
-	(org-caldav-retrieve-oauth2-token org-caldav-url org-caldav-calendar-id))
-      (unless org-caldav--connection-verified
-	(let ((numretry 0)
-	      success)
-	  (while (null success)
-	    (condition-case err
-		(progn
-		  (org-caldav-check-connection)
-		  (setq success t)
-		  (setq org-caldav--connection-verified t))
-	      (error
-	       (if (= numretry (1- org-caldav-retry-attempts))
+  (let ((org-caldav--unanswered (list nil)))
+    (org-caldav--call-with-calendar
+     calendar
+     (lambda ()
+       (when (org-caldav-sync-do-org->cal)
+	 (org-caldav--check-org-files))
+       ;; Check if we need to do OAuth2
+       (when (org-caldav-use-oauth2)
+	 ;; We need to do oauth2. Check if it is available.
+	 (org-caldav-check-oauth2 org-caldav-url)
+	 ;; Retrieve token
+	 (org-caldav-retrieve-oauth2-token org-caldav-url org-caldav-calendar-id))
+       (unless org-caldav--connection-verified
+	 (let ((numretry 0)
+	       success)
+	   (while (null success)
+	     (condition-case err
+		 (progn
 		   (org-caldav-check-connection)
-		 (org-caldav-debug-print
-		  1 "Got error while checking connection (will try again):" err)
-		 (cl-incf numretry)))))))
-      (unless resume
-	(setq org-caldav-event-list nil
-	      org-caldav-previous-files nil)
-	(org-caldav-load-sync-state)
-	;; Check if org files were removed.
-	(when org-caldav-previous-files
-	  (let ((missing (cl-set-difference org-caldav-previous-files
-					    org-caldav-files
-					    :test #'string=)))
-	    (when (and missing
-		       (not (yes-or-no-p
-			     (concat "WARNING: Previously synced file(s) are missing: "
-				     (mapconcat 'identity missing ",")
-				     "%s. Are you sure you want to sync? "))))
-	      (user-error "Sync aborted"))))
-	;; Remove status in event list
-	(dolist (cur org-caldav-event-list)
-	  (unless (eq (org-caldav-event-status cur) 'ignored)
-	    (org-caldav-event-set-status cur nil)))
-	;; Push local REPLY changes before the Org->Cal pipeline
-	;; runs, so the MD5 update prevents a spurious full export.
-	(org-caldav-push-reply-changes)
-	;; Update events for the org->cal direction
-	(when (org-caldav-sync-do-org->cal)
-	  ;; Export Org to icalendar format
-	  (setq org-caldav-ics-buffer (org-caldav-generate-ics))
-	  (org-caldav-update-eventdb-from-org org-caldav-ics-buffer))
-	;; Update events for the cal->org direction
-	(when (org-caldav-sync-do-cal->org)
-	  (org-caldav-update-eventdb-from-cal)))
-      ;; When resuming, the ICS buffer from the aborted sync may have
-      ;; been killed.  Regenerate it so the org->cal phase below can
-      ;; push pending events and the cleanup at the end can delete the
-      ;; temporary file.
-      (when (and resume
-		 (org-caldav-sync-do-org->cal)
-		 (not (buffer-live-p org-caldav-ics-buffer)))
-	(setq org-caldav-ics-buffer (org-caldav-generate-ics)))
-      (when (org-caldav-sync-do-org->cal)
-	(org-caldav-update-events-in-cal
-	 (and (buffer-live-p org-caldav-ics-buffer) org-caldav-ics-buffer)))
-      (when  (org-caldav-sync-do-cal->org)
-	(org-caldav-update-events-in-org))
-      (org-caldav-save-sync-state)
-      (setq org-caldav-event-list nil)
-      (when (and (org-caldav-sync-do-org->cal)
-		 (buffer-live-p org-caldav-ics-buffer))
-	(let ((icsfile (buffer-file-name org-caldav-ics-buffer)))
-	  (with-current-buffer org-caldav-ics-buffer
-	    (set-buffer-modified-p nil)
-	    (kill-buffer))
-	  (when icsfile (delete-file icsfile)))))))
+		   (setq success t)
+		   (setq org-caldav--connection-verified t))
+	       (error
+		(if (= numretry (1- org-caldav-retry-attempts))
+		    (org-caldav-check-connection)
+		  (org-caldav-debug-print
+		   1 "Got error while checking connection (will try again):" err)
+		  (cl-incf numretry)))))))
+       (org-caldav--sync-events resume)
+       (org-caldav-save-sync-state)
+       (setq org-caldav-event-list nil)
+       (when (and (org-caldav-sync-do-org->cal)
+		  (buffer-live-p org-caldav-ics-buffer))
+	 (let ((icsfile (buffer-file-name org-caldav-ics-buffer)))
+	   (with-current-buffer org-caldav-ics-buffer
+	     (set-buffer-modified-p nil)
+	     (kill-buffer))
+	   (when icsfile (delete-file icsfile))))))))
+
+(defun org-caldav--call-with-calendar (calendar function)
+  "Call FUNCTION with the settings of CALENDAR in effect.
+CALENDAR is a plist as described in `org-caldav-calendars', or nil."
+  (let (variables values)
+    (while calendar
+      (push (org-caldav-var-for-key (pop calendar)) variables)
+      (push (pop calendar) values))
+    (cl-progv variables values
+      (funcall function))))
+
+(defun org-caldav--check-org-files ()
+  "Offer to create the Org files to sync that do not exist."
+  (dolist (filename (org-caldav-get-org-files-for-sync))
+    (when (not (file-exists-p filename))
+      (if (yes-or-no-p (format "File %s does not exist, create it?" filename))
+	  (write-region "" nil filename)
+	(user-error "File %s does not exist" filename)))))
+
+(defun org-caldav--missing-files ()
+  "Return the files of the previous sync that are not synced anymore."
+  (cl-set-difference org-caldav-previous-files org-caldav-files
+		     :test #'string=))
+
+(defun org-caldav--sync-events (resume)
+  "Find what changed since the last sync, and apply it on both sides.
+If RESUME is non-nil, only apply what the aborted sync found.  The
+caller saves the sync state."
+  (setq org-caldav--entries nil)
+  (unless resume
+    (setq org-caldav-event-list nil
+	  org-caldav-previous-files nil)
+    (org-caldav-load-sync-state)
+    ;; Check if org files were removed.
+    (let ((missing (org-caldav--missing-files)))
+      (when (and missing
+		 (not (yes-or-no-p
+		       (format "WARNING: Previously synced file(s) are missing: %s. \
+Are you sure you want to sync? "
+			       (mapconcat #'identity missing ",")))))
+	(user-error "Sync aborted")))
+    ;; Remove status in event list
+    (dolist (cur org-caldav-event-list)
+      (unless (eq (org-caldav-event-status cur) 'ignored)
+	(org-caldav-event-set-status cur nil)))
+    ;; Push local REPLY changes before the Org->Cal pipeline
+    ;; runs, so the MD5 update prevents a spurious full export.
+    (org-caldav-push-reply-changes)
+    ;; Update events for the org->cal direction
+    (when (org-caldav-sync-do-org->cal)
+      ;; Export Org to icalendar format
+      (setq org-caldav-ics-buffer (org-caldav-generate-ics))
+      (org-caldav-update-eventdb-from-org org-caldav-ics-buffer))
+    ;; Update events for the cal->org direction
+    (when (org-caldav-sync-do-cal->org)
+      (org-caldav-update-eventdb-from-cal)))
+  ;; When resuming, the ICS buffer from the aborted sync may have
+  ;; been killed.  Regenerate it so the org->cal phase below can
+  ;; push pending events and the cleanup at the end can delete the
+  ;; temporary file.
+  (when (and resume
+	     (org-caldav-sync-do-org->cal)
+	     (not (buffer-live-p org-caldav-ics-buffer)))
+    (setq org-caldav-ics-buffer (org-caldav-generate-ics)))
+  (when (org-caldav-sync-do-org->cal)
+    (org-caldav-update-events-in-cal
+     (and (buffer-live-p org-caldav-ics-buffer) org-caldav-ics-buffer)))
+  (when (org-caldav-sync-do-cal->org)
+    (org-caldav-update-events-in-org)))
+
+(defun org-caldav--org-files ()
+  "Return the Org files a sync reads or changes."
+  (delete-dups
+   (delq nil (append org-caldav-files
+		     (list (org-caldav-inbox-file org-caldav-inbox))))))
+
+(defun org-caldav--org-buffer (file)
+  "Return the buffer that visits the Org FILE, after visiting it if needed."
+  (or (org-find-base-buffer-visiting file)
+      (find-file-noselect file)))
+
+(defun org-caldav--entries ()
+  "Return the value of `org-caldav--read-entries' for the current sync."
+  (or org-caldav--entries
+      (setq org-caldav--entries (org-caldav--read-entries))))
+
+(defun org-caldav--read-entries ()
+  "Read the entries with an ID in the synced Org files.
+Return a hash table from ID to (MARKER IMPORTED REPLY).  MARKER is
+nil in an entry without a REPLY property.
+
+Also tell Org in which file each ID is.  Org would otherwise read all
+of its files again to find an ID it does not know."
+  (let ((entries (make-hash-table :test #'equal))
+	(case-fold-search t))
+    (unless (hash-table-p org-id-locations)
+      (org-id-locations-load))
+    (dolist (file (org-caldav--org-files))
+      (when (file-exists-p file)
+	(let ((location (abbreviate-file-name file)))
+	  (with-current-buffer (org-caldav--org-buffer file)
+	    (org-with-wide-buffer
+	     (goto-char (point-min))
+	     (while (re-search-forward org-outline-regexp-bol nil t)
+	       (let* ((beg (match-beginning 0))
+		      (drawer (org-caldav--skip-heading))
+		      (id (org-caldav--drawer-value "ID" drawer)))
+		 (when id
+		   (let ((reply (org-caldav--drawer-value "REPLY" drawer)))
+		     (puthash id
+			      (list (when reply (copy-marker beg))
+				    (org-caldav--drawer-value "ICAL_EVENT" drawer)
+				    reply)
+			      entries))
+		   (unless (equal (gethash id org-id-locations) location)
+		     (puthash id location org-id-locations))))))))))
+    entries))
+
+(defun org-caldav--skip-heading ()
+  "Move from a heading to the text below it.
+Skip the planning line and the property drawer.  Return the position
+of the drawer, or nil if there is none."
+  (forward-line)
+  (when (looking-at-p org-planning-line-re)
+    (forward-line))
+  (when (looking-at org-property-drawer-re)
+    (prog1 (point)
+      (goto-char (match-end 0))
+      (forward-line))))
+
+(defun org-caldav--drawer-value (property drawer)
+  "Return the value of PROPERTY in the drawer between DRAWER and point.
+Return nil if DRAWER is nil or does not have the property."
+  (when drawer
+    (let ((end (point)))
+      (save-excursion
+	(goto-char drawer)
+	(when (re-search-forward
+	       (format "^[ \t]*:%s:[ \t]+\\(.*?\\)[ \t]*$" property) end t)
+	  (let ((value (match-string-no-properties 1)))
+	    (unless (member value '("" "nil"))
+	      value)))))))
+
+(defun org-caldav--call-in-context (function)
+  "Call FUNCTION, which reads and changes the synced Org files.
+Its messages go to the debug buffer."
+  ;; `org-map-entries' obeys the global skip function, which would
+  ;; hide entries from the sync.
+  (let ((org-agenda-skip-function-global nil))
+    (cl-letf (((symbol-function 'message)
+	       (lambda (fmt &rest args)
+		 (when (and fmt (not inhibit-message))
+		   (org-caldav-debug-print 1 (apply #'format-message fmt args)))))
+	      ;; `org-caldav--read-entries' already told Org about the
+	      ;; IDs in the synced files.  For an ID in none of them, Org
+	      ;; would read every agenda file.
+	      ((symbol-function 'org-id-update-id-locations) #'ignore))
+      (funcall function))))
 
 ;;;###autoload
 (defun org-caldav-sync ()
   "Sync Org with calendar."
   (interactive)
-  (unless (or (> emacs-major-version 24)
-	      (and (= emacs-major-version 24)
-		   (> emacs-minor-version 2)))
-    (user-error "You have to use at least Emacs 24.3"))
-  (org-caldav-debug-print 1 "========== Started sync.")
-  (cl-letf (((symbol-function 'message)
-	     (lambda (fmt &rest args)
-	       (org-caldav-debug-print 1 (apply #'format fmt args)))))
-    (if (and org-caldav-event-list
-	     (not (eq org-caldav-resume-aborted 'never))
-	     (or (eq org-caldav-resume-aborted 'always)
-		 (and (eq org-caldav-resume-aborted 'ask)
-		      (y-or-n-p "Last sync seems to have been aborted. \
+  (org-caldav--sync-in-foreground))
+
+(defun org-caldav--sync-in-foreground ()
+  "Sync Org with calendar, and wait until it is done."
+  (let ((org-caldav--sync-start-time (float-time)))
+    (org-caldav-debug-print 1 "========== Started sync.")
+    (org-caldav--call-in-context
+     (lambda ()
+       (if (and org-caldav-event-list
+		(not (eq org-caldav-resume-aborted 'never))
+		(or (eq org-caldav-resume-aborted 'always)
+		    (and (eq org-caldav-resume-aborted 'ask)
+			 (y-or-n-p "Last sync seems to have been aborted. \
 Should I try to resume? "))))
-	(org-caldav-sync-calendar org-caldav-previous-calendar t)
-      (setq org-caldav-sync-result nil)
-      (if (null org-caldav-calendars)
-	  (org-caldav-sync-calendar)
-	(dolist (calendar org-caldav-calendars)
-	  (org-caldav-debug-print 1 "Syncing first calendar entry:" calendar)
-	  (org-caldav-sync-calendar calendar)))))
+	   (org-caldav-sync-calendar org-caldav-previous-calendar t)
+	 (setq org-caldav-sync-result nil)
+	 (if (null org-caldav-calendars)
+	     (org-caldav-sync-calendar)
+	   (dolist (calendar org-caldav-calendars)
+	     (org-caldav-debug-print 1 "Syncing first calendar entry:" calendar)
+	     (org-caldav-sync-calendar calendar)))))))
   (when org-caldav-show-sync-results
     (org-caldav-display-sync-results))
   ;; Clean up dead url.el connection buffers.
@@ -1736,20 +1855,46 @@ level to add a new child entry."
       (when (>= npercent (car to))
         (setq tstate (car (cdr to)))))))
 
-(defun org-caldav-update-events-in-org ()
-  "Update events in Org files."
-  (org-caldav-debug-print 1 "=== Updating events in Org")
-  (let ((events (append (org-caldav-filter-events 'new-in-cal)
-			(org-caldav-filter-events 'changed-in-cal)))
-	(url-show-status nil)
-	(counter 0)
-	eventdata-alist event-exceptions event-exdates buf uid timesync is-todo)
+(defun org-caldav--atomically (function)
+  "Call FUNCTION, and undo its changes in the synced Org files if it fails."
+  (let* ((undo-outer-limit nil)
+	 (undo-limit most-positive-fixnum)
+	 (undo-strong-limit most-positive-fixnum)
+	 (changes (mapcan (lambda (file)
+			    (prepare-change-group (org-caldav--org-buffer file)))
+			  (seq-filter #'file-exists-p (org-caldav--org-files))))
+	 success)
+    (unwind-protect
+	(progn
+	  (activate-change-group changes)
+	  (prog1 (funcall function)
+	    (setq success t)))
+      (if success
+	  (accept-change-group changes)
+	(cancel-change-group changes)))))
 
-    (dolist (cur events)
-      (catch 'next
-	(setq uid (car cur))
-	(setq counter (1+ counter))
-	(let ((event-buf (org-caldav-get-event uid)))
+(defun org-caldav--import-failed (event err)
+  "Note that EVENT could not be changed in Org because of the error ERR.
+The next sync tries again."
+  (org-caldav-debug-print
+   1 (format "Event UID %s: Error while doing Cal --> Org: %s"
+	     (car event) (error-message-string err)))
+  (push (list org-caldav-calendar-id (car event)
+	      (org-caldav-event-status event) 'error:cal->org)
+	org-caldav-sync-result)
+  (if (eq (org-caldav-event-status event) 'new-in-cal)
+      ;; The sync state leaves these out.
+      (org-caldav-event-set-status event 'error)
+    ;; Differs from the etag in the calendar, as before the sync.
+    (org-caldav-event-set-etag event "")
+    (org-caldav-event-set-status event 'synced)))
+
+(defun org-caldav--update-event-in-org (cur counter total)
+  "Update the event CUR in Org, which is number COUNTER of TOTAL."
+  (let ((uid (car cur))
+	eventdata-alist event-exceptions event-exdates buf timesync is-todo)
+    (catch 'next
+      (let ((event-buf (org-caldav-get-event uid)))
 	(unless event-buf
 	  ;; Event was deleted from server — skip it.
 	  (message "Event UID %s no longer exists on server, skipping." uid)
@@ -1775,217 +1920,230 @@ level to add a new child entry."
 	    (setq eventdata-alist (plist-get parsed :master))
 	    (setq event-exceptions (plist-get parsed :exceptions))
 	    (setq event-exdates (plist-get parsed :exdates)))))
-	(message "Getting event %d of %d Cal --> Org: %s"
-		 counter (length events)
-		 (or (alist-get 'summary eventdata-alist) uid))
-	(cond
-	 ((eq (org-caldav-event-status cur) 'new-in-cal)
-	  ;; This is a new event.
-	  (condition-case nil
-	      (with-current-buffer (find-file-noselect
-				    (org-caldav-inbox-file org-caldav-inbox))
-		(let* ((base-uid (org-caldav--subseries-base-uid uid))
-		       (parent-marker (when base-uid
-					(org-id-find base-uid t)))
-		       ;; Compute exception-aware timestamps if applicable.
-		       (exc-ts (org-caldav--build-exception-aware-timestamps
-				eventdata-alist event-exceptions event-exdates))
-		       (full-alist (append eventdata-alist
-					  `((exception-timestamps . ,exc-ts)))))
-		  (if (and parent-marker
-			   (eq (marker-buffer parent-marker)
-			       (current-buffer)))
-		      ;; Sub-series with parent in same file:
-		      ;; insert as child of parent heading.
-		      (progn
-			(org-caldav-debug-print
-			 1 (format "Event UID %s: New sub-series --> child of %s."
-				   uid base-uid))
-			(goto-char (marker-position parent-marker))
-			(let ((level (org-current-level)))
-			  (org-end-of-subtree t t)
-			  (unless (bolp) (insert "\n"))
-			  (org-caldav-insert-org-event-or-todo
-			   (append full-alist
-				   `((uid . ,uid)
-				     (level . ,(1+ level)))))))
-		    ;; Normal insertion into inbox.
-		    (let ((point-and-level (org-caldav-inbox-point-and-level
-					    org-caldav-inbox eventdata-alist)))
-		      (org-caldav-debug-print
-		       1 (format "Event UID %s: New in Cal --> Org inbox." uid))
-		      (goto-char (car point-and-level))
-		      (org-caldav-insert-org-event-or-todo
-		       (append full-alist
-			       `((uid . ,uid)
-				 (level . ,(cdr point-and-level))))))))
-		(push (list org-caldav-calendar-id uid
-			    (org-caldav-event-status cur) 'cal->org)
-		      org-caldav-sync-result)
-		(setq buf (current-buffer))
-		;; Store imported reply in sync state.
-		(let ((att (cdr (assq 'attendee-data eventdata-alist))))
-		  (when att
-		    (org-caldav-event-set-reply
-		     cur (org-caldav--partstat-to-reply
-			  (plist-get att :my-partstat)))))
-                )
-	    (error
-	     ;; inbox file/headline could not be found
-	     (org-caldav-event-set-status cur 'error)
-	     (push (list org-caldav-calendar-id uid
-			 (org-caldav-event-status cur) 'error:inbox-notfound)
-		   org-caldav-sync-result)
-	     (throw 'next nil))))
-	 ((string-match "^orgsexp-" uid)
-	  ;; This was generated by a org-sexp, we cannot sync it this way.
-	  (org-caldav-debug-print
-	   1 (format "Event UID %s: Changed in Cal, but this is a sexp entry \
-which can only be synced to calendar. Ignoring." uid))
-	  (org-caldav-event-set-status cur 'synced)
+      (message "Getting event %d of %d Cal --> Org: %s"
+	       counter total
+	       (or (alist-get 'summary eventdata-alist) uid))
+      (cond
+       ((eq (org-caldav-event-status cur) 'new-in-cal)
+	;; This is a new event.
+	(with-current-buffer (find-file-noselect
+			      (org-caldav-inbox-file org-caldav-inbox))
+	  (let* ((base-uid (org-caldav--subseries-base-uid uid))
+		 (parent-marker (when base-uid
+				  (org-id-find base-uid t)))
+		 ;; Compute exception-aware timestamps if applicable.
+		 (exc-ts (org-caldav--build-exception-aware-timestamps
+			  eventdata-alist event-exceptions event-exdates))
+		 (full-alist (append eventdata-alist
+				     `((exception-timestamps . ,exc-ts)))))
+	    (if (and parent-marker
+		     (eq (marker-buffer parent-marker)
+			 (current-buffer)))
+		;; Sub-series with parent in same file:
+		;; insert as child of parent heading.
+		(progn
+		  (org-caldav-debug-print
+		   1 (format "Event UID %s: New sub-series --> child of %s."
+			     uid base-uid))
+		  (goto-char (marker-position parent-marker))
+		  (let ((level (org-current-level)))
+		    (org-end-of-subtree t t)
+		    (unless (bolp) (insert "\n"))
+		    (org-caldav-insert-org-event-or-todo
+		     (append full-alist
+			     `((uid . ,uid)
+			       (level . ,(1+ level)))))))
+	      ;; Normal insertion into inbox.
+	      (let ((point-and-level (org-caldav-inbox-point-and-level
+				      org-caldav-inbox eventdata-alist)))
+		(org-caldav-debug-print
+		 1 (format "Event UID %s: New in Cal --> Org inbox." uid))
+		(goto-char (car point-and-level))
+		(org-caldav-insert-org-event-or-todo
+		 (append full-alist
+			 `((uid . ,uid)
+			   (level . ,(cdr point-and-level))))))))
 	  (push (list org-caldav-calendar-id uid
-		      (org-caldav-event-status cur) 'error:changed-orgsexp)
+		      (org-caldav-event-status cur) 'cal->org)
 		org-caldav-sync-result)
-	  (throw 'next nil))
-	 (t
-	  ;; This is a changed event.
-	  (org-caldav-debug-print
-	   1 (format "Event UID %s: Changed in Cal --> Org" uid))
-	  (let-alist (append eventdata-alist
-                             `((marker . ,(org-id-find (car cur) t))))
-	    (when (null .marker)
-	      (error "Could not find UID %s." (car cur)))
-	    (with-current-buffer (marker-buffer .marker)
-	      (goto-char (marker-position .marker))
-	      (when org-caldav-backup-file
-		(org-caldav-backup-item))
-	      ;; See what we should sync.
-	      (when (or (eq org-caldav-sync-changes-to-org 'title-only)
-			(eq org-caldav-sync-changes-to-org 'title-and-timestamp))
-		;; Sync title
-		(org-caldav-change-heading .summary)
-                ;; Sync categories
-                (save-excursion
-                  (org-back-to-heading)
-                  (org-caldav--org-set-tags-to .categories))
-                  ;; Sync location
-		  (org-caldav-change-location .location)
-                  (when is-todo
-                    ;; Sync priority
-                    (let* ((nprio (string-to-number (or .priority "0")))
-                           (r nil)
-                           (vprio (dolist (p org-caldav-todo-priority r)
-                                    (when (>= nprio (car p))
-                                      (setq r (car (cdr p)))))))
-                      (when vprio
-                        (org-priority (string-to-char vprio))))
-                    ;; Sync todo status
-                    (org-todo (org-caldav--todo-percent-to-state
-                               (string-to-number .percent-complete)))))
-	      (when (or (eq org-caldav-sync-changes-to-org 'timestamp-only)
-			(eq org-caldav-sync-changes-to-org 'title-and-timestamp))
-                (if (not is-todo)
-                    ;; Sync timestamp; also sets timesync to 'orgsexp
-                    ;; if unable to sync due to s-expression
-                    (progn
-                      (org-narrow-to-subtree)
-                      (goto-char (point-min))
-		      (setq timesync
-                            (if (search-forward "<%%(" nil t)
-                                'orgsexp
-                              (let ((exc-ts (org-caldav--build-exception-aware-timestamps
-                                             eventdata-alist event-exceptions event-exdates)))
-                                (let ((indent (if org-adapt-indentation "  " "")))
-                                  (if exc-ts
-                                      ;; Exception-aware: replace the contiguous
-                                      ;; bare-timestamp block with the computed set.
-                                      (org-caldav--replace-bare-timestamps
-                                       indent exc-ts)
-                                    ;; Normal: replace the block with the master
-                                    ;; timestamp plus any UNTIL-bounded instances.
-                                    (let ((tr (org-caldav-create-time-range
-                                               .start-d .start-t
-                                               .end-d .end-t
-                                               .e-type .rrule-props))
-                                          (additional
-                                           (when (and .rrule-props
-                                                      (assoc 'UNTIL .rrule-props))
-                                             (org-caldav--rrule-additional-instances
-                                              .start-d .start-t .end-t
-                                              .rrule-props))))
-                                      (org-caldav--replace-bare-timestamps
-                                       indent (cons tr additional))))
-                                  t))))
-                      (widen))
-                  ;; Sync scheduled
-                  (when .start-d
-                    (org--deadline-or-schedule
-                     nil 'scheduled (org-caldav-convert-to-org-time
-                                     .start-d .start-t)))
-                  ;; Sync deadline
-                  (when .due-d
-                    (org--deadline-or-schedule
-                     nil 'deadline (org-caldav-convert-to-org-time
-                                    .due-d .due-t)))
-                  ;; Sync completion time
-                  (when .completed-d (org-add-planning-info
-                                      'closed (org-caldav-convert-to-org-time
-                                               .completed-d .completed-t)))))
-	      (when (eq org-caldav-sync-changes-to-org 'all)
-		;; Sync everything, so first remove the old one.
-		(let ((level (org-current-level))
-		      (exc-ts (org-caldav--build-exception-aware-timestamps
-			       eventdata-alist event-exceptions event-exdates)))
-		  (delete-region (org-entry-beginning-position)
-				 (org-entry-end-position))
-		  (org-caldav-insert-org-event-or-todo
-		   (append eventdata-alist `((uid . ,uid)
-                                             (level . ,level)
-                                             (exception-timestamps . ,exc-ts))))))
-	      (setq buf (current-buffer))
-	      (push (list org-caldav-calendar-id uid
-			  (org-caldav-event-status cur)
-			  (if (eq timesync 'orgsexp)
-			      'error:changed-orgsexp 'cal->org))
-		    org-caldav-sync-result)
-              )))))
-	;; Update the event database.
+	  (setq buf (current-buffer))
+	  ;; Store imported reply in sync state.
+	  (let ((att (cdr (assq 'attendee-data eventdata-alist))))
+	    (when att
+	      (org-caldav-event-set-reply
+	       cur (org-caldav--partstat-to-reply
+		    (plist-get att :my-partstat)))))
+          ))
+       ((string-match "^orgsexp-" uid)
+	;; This was generated by a org-sexp, we cannot sync it this way.
+	(org-caldav-debug-print
+	 1 (format "Event UID %s: Changed in Cal, but this is a sexp entry \
+which can only be synced to calendar. Ignoring." uid))
 	(org-caldav-event-set-status cur 'synced)
-	;; Store imported reply in sync state and update org heading.
-	(let ((att (cdr (assq 'attendee-data eventdata-alist))))
-	  (when att
-	    (let ((server-reply (org-caldav--partstat-to-reply
-				 (plist-get att :my-partstat))))
-	      (org-caldav-event-set-reply cur server-reply)
-	      ;; Keep the org REPLY property in sync with the server so
-	      ;; that push-reply-changes won't push a stale acceptance
-	      ;; when the organizer has updated the event.
-	      (when server-reply
-		(let ((marker (org-id-find uid t)))
-		  (when marker
-		    (let ((org-reply (org-entry-get marker "REPLY")))
-		      (when (and org-reply
-				 (not (string= org-reply server-reply)))
-			(org-caldav-debug-print
-			 1 (format "UID %s: Updating org REPLY '%s' -> '%s' to match server."
-				   uid org-reply server-reply))
-			(org-entry-put marker "REPLY" server-reply)))))))))
-	(with-current-buffer buf
-	  (org-caldav-event-set-md5
-	   cur (md5 (buffer-substring-no-properties
-		     (org-entry-beginning-position)
-		     (org-entry-end-position)))))))
+	(push (list org-caldav-calendar-id uid
+		    (org-caldav-event-status cur) 'error:changed-orgsexp)
+	      org-caldav-sync-result)
+	(throw 'next nil))
+       (t
+	;; This is a changed event.
+	(org-caldav-debug-print
+	 1 (format "Event UID %s: Changed in Cal --> Org" uid))
+	(let-alist (append eventdata-alist
+                           `((marker . ,(org-id-find (car cur) t))))
+	  (when (null .marker)
+	    (error "Could not find UID %s." (car cur)))
+	  (with-current-buffer (marker-buffer .marker)
+	    (goto-char (marker-position .marker))
+	    (when org-caldav-backup-file
+	      (org-caldav-backup-item))
+	    ;; See what we should sync.
+	    (when (or (eq org-caldav-sync-changes-to-org 'title-only)
+		      (eq org-caldav-sync-changes-to-org 'title-and-timestamp))
+	      ;; Sync title
+	      (org-caldav-change-heading .summary)
+              ;; Sync categories
+              (save-excursion
+                (org-back-to-heading)
+                (org-caldav--org-set-tags-to .categories))
+              ;; Sync location
+	      (org-caldav-change-location .location)
+              (when is-todo
+                ;; Sync priority
+                (let* ((nprio (string-to-number (or .priority "0")))
+                       (r nil)
+                       (vprio (dolist (p org-caldav-todo-priority r)
+                                (when (>= nprio (car p))
+                                  (setq r (car (cdr p)))))))
+                  (when vprio
+                    (org-priority (string-to-char vprio))))
+                ;; Sync todo status
+                (org-todo (org-caldav--todo-percent-to-state
+                           (string-to-number .percent-complete)))))
+	    (when (or (eq org-caldav-sync-changes-to-org 'timestamp-only)
+		      (eq org-caldav-sync-changes-to-org 'title-and-timestamp))
+              (if (not is-todo)
+                  ;; Sync timestamp; also sets timesync to 'orgsexp
+                  ;; if unable to sync due to s-expression
+                  (progn
+                    (org-narrow-to-subtree)
+                    (goto-char (point-min))
+		    (setq timesync
+                          (if (search-forward "<%%(" nil t)
+                              'orgsexp
+                            (let ((exc-ts (org-caldav--build-exception-aware-timestamps
+                                           eventdata-alist event-exceptions event-exdates)))
+                              (let ((indent (if org-adapt-indentation "  " "")))
+                                (if exc-ts
+                                    ;; Exception-aware: replace the contiguous
+                                    ;; bare-timestamp block with the computed set.
+                                    (org-caldav--replace-bare-timestamps
+                                     indent exc-ts)
+                                  ;; Normal: replace the block with the master
+                                  ;; timestamp plus any UNTIL-bounded instances.
+                                  (let ((tr (org-caldav-create-time-range
+                                             .start-d .start-t
+                                             .end-d .end-t
+                                             .e-type .rrule-props))
+                                        (additional
+                                         (when (and .rrule-props
+                                                    (assoc 'UNTIL .rrule-props))
+                                           (org-caldav--rrule-additional-instances
+                                            .start-d .start-t .end-t
+                                            .rrule-props))))
+                                    (org-caldav--replace-bare-timestamps
+                                     indent (cons tr additional))))
+                                t))))
+                    (widen))
+                ;; Sync scheduled
+                (when .start-d
+                  (org--deadline-or-schedule
+                   nil 'scheduled (org-caldav-convert-to-org-time
+                                   .start-d .start-t)))
+                ;; Sync deadline
+                (when .due-d
+                  (org--deadline-or-schedule
+                   nil 'deadline (org-caldav-convert-to-org-time
+                                  .due-d .due-t)))
+                ;; Sync completion time
+                (when .completed-d (org-add-planning-info
+                                    'closed (org-caldav-convert-to-org-time
+                                             .completed-d .completed-t)))))
+	    (when (eq org-caldav-sync-changes-to-org 'all)
+	      ;; Sync everything, so first remove the old one.
+	      (let ((level (org-current-level))
+		    (exc-ts (org-caldav--build-exception-aware-timestamps
+			     eventdata-alist event-exceptions event-exdates)))
+		(delete-region (org-entry-beginning-position)
+			       (org-entry-end-position))
+		(org-caldav-insert-org-event-or-todo
+		 (append eventdata-alist `((uid . ,uid)
+                                           (level . ,level)
+                                           (exception-timestamps . ,exc-ts))))))
+	    (setq buf (current-buffer))
+	    (push (list org-caldav-calendar-id uid
+			(org-caldav-event-status cur)
+			(if (eq timesync 'orgsexp)
+			    'error:changed-orgsexp 'cal->org))
+		  org-caldav-sync-result)
+            ))))
+      ;; Update the event database.
+      (org-caldav-event-set-status cur 'synced)
+      ;; Store imported reply in sync state and update org heading.
+      (let ((att (cdr (assq 'attendee-data eventdata-alist))))
+	(when att
+	  (let ((server-reply (org-caldav--partstat-to-reply
+			       (plist-get att :my-partstat))))
+	    (org-caldav-event-set-reply cur server-reply)
+	    ;; Keep the org REPLY property in sync with the server so
+	    ;; that push-reply-changes won't push a stale acceptance
+	    ;; when the organizer has updated the event.
+	    (when server-reply
+	      (let ((marker (org-id-find uid t)))
+		(when marker
+		  (let ((org-reply (org-entry-get marker "REPLY")))
+		    (when (and org-reply
+			       (not (string= org-reply server-reply)))
+		      (org-caldav-debug-print
+		       1 (format "UID %s: Updating org REPLY '%s' -> '%s' to match server."
+				 uid org-reply server-reply))
+		      (org-entry-put marker "REPLY" server-reply)))))))))
+      (with-current-buffer buf
+	(org-caldav-event-set-md5
+	 cur (md5 (buffer-substring-no-properties
+		   (org-entry-beginning-position)
+		   (org-entry-end-position))))))))
+
+(defun org-caldav-update-events-in-org ()
+  "Update events in Org files."
+  (org-caldav-debug-print 1 "=== Updating events in Org")
+  (let ((events (append (org-caldav-filter-events 'new-in-cal)
+			(org-caldav-filter-events 'changed-in-cal)))
+	(url-show-status nil)
+	(counter 0))
+    (dolist (cur events)
+      (setq counter (1+ counter))
+      ;; One event that Org cannot take must not stop the others.
+      (condition-case err
+	  (org-caldav--atomically
+	   (lambda ()
+	     (org-caldav--update-event-in-org cur counter (length events))))
+	(org-caldav-no-answer (signal (car err) (cdr err)))
+	(error (org-caldav--import-failed cur err)))))
   ;; (Maybe) delete entries which were deleted in calendar.
   (unless (eq org-caldav-delete-org-entries 'never)
     (dolist (cur (org-caldav-filter-events 'deleted-in-cal))
-      (org-id-goto (car cur))
-      (let ((heading (or (org-entry-get (point) "ITEM") (car cur))))
-	(when (or (eq org-caldav-delete-org-entries 'always)
+      (let* ((marker (org-id-find (car cur) t))
+	     (heading (or (when marker (org-entry-get marker "ITEM"))
+			  (car cur))))
+	(when (or (null marker)
+		  (eq org-caldav-delete-org-entries 'always)
 		  (and (eq org-caldav-delete-org-entries 'ask)
 		       (y-or-n-p (format "Delete '%s' locally? " heading))))
 	  (message "Deleting from org: %s" heading)
-	  (delete-region (org-entry-beginning-position)
-			 (org-entry-end-position))
+	  (when marker
+	    (org-with-point-at marker
+	      (delete-region (org-entry-beginning-position)
+			     (org-entry-end-position))))
 	(setq org-caldav-event-list
 	      (delete cur org-caldav-event-list))
 	(org-caldav-debug-print 1
@@ -2008,17 +2166,18 @@ statuses (so event status is nil for previously synced events).
 It updates MD5 and etag after push to prevent the normal Org->Cal
 pipeline from re-exporting the event."
   (org-caldav-debug-print 1 "=== Checking for REPLY changes to push")
-  (let (events-pushed)
+  (let ((entries (org-caldav--entries))
+	events-pushed)
     (dolist (cur org-caldav-event-list)
       ;; After sync-state load and status clear, previously synced
       ;; events have nil status.  Also accept 'synced for robustness.
       (when (memq (org-caldav-event-status cur) '(nil synced))
 	(let* ((uid (car cur))
 	       (stored-reply (org-caldav-event-reply cur))
-	       (marker (org-id-find uid t))
-	       (org-reply (when marker
-			    (org-entry-get marker "REPLY")))
-	       (summary (when marker
+	       (entry (gethash uid entries))
+	       (marker (car entry))
+	       (org-reply (nth 2 entry))
+	       (summary (when (and marker (not (equal org-reply stored-reply)))
 			  (org-entry-get marker "ITEM"))))
 	  ;; Bootstrap: when stored-reply is nil but org has a REPLY,
 	  ;; fetch the server's PARTSTAT to establish baseline.
@@ -2256,6 +2415,10 @@ match org-caldav-skip-conditions."
 (defun org-caldav-generate-ics ()
   "Generate ICS file from `org-caldav-files'.
 Returns buffer containing the ICS file."
+  (org-caldav--export))
+
+(defun org-caldav--export ()
+  "Export the Org files to a buffer with iCalendar text, and return it."
   (let ((_icalendar-file
 	 (if (featurep 'ox-icalendar)
 	     'org-icalendar-combined-agenda-file
@@ -2267,6 +2430,8 @@ Returns buffer containing the ICS file."
 	(org-icalendar-store-UID nil)
 	;; Does not work yet
 	(org-icalendar-include-bbdb-anniversaries nil)
+	;; One dead link in any entry would end every sync.
+	(org-export-with-broken-links (or org-export-with-broken-links 'mark))
 	(icalendar-uid-format "orgsexp-%h")
 	(org-icalendar-date-time-format
 	 (cond
@@ -2300,6 +2465,9 @@ Returns buffer containing the ICS file."
                      '(org-caldav-skip-function)
                      (when org-caldav-todo-deadline-schedule-warning-days
                        '(org-caldav-scheduled-from-deadline))))
+	    (org-export-before-processing-functions
+	     (append org-export-before-processing-functions
+		     '(org-caldav--trim-export)))
 	    (org-agenda-new-buffers nil))
 	(unwind-protect
 	    (let ((ics-string
@@ -2325,6 +2493,105 @@ Returns buffer containing the ICS file."
 		(org-caldav--strip-zero-width-spaces)
 		(current-buffer)))
 	  (org-release-buffers org-agenda-new-buffers))))))
+
+(defconst org-caldav--export-whole-regexp
+  (rx (or (seq "<" (= 4 digit) "-" (= 2 digit) "-" (= 2 digit))
+	  "<%%(" (seq bol "%%(")
+	  "<<" "[fn:" "{{{" "src_" "call_"
+	  (seq bol (* blank) "#+" (or "include:" "call:" "begin_src"))))
+  "Text of an entry that can become an event, or that other entries use.")
+
+(defun org-caldav--export-headings ()
+  "Return a vector with (BEG LEVEL META-END IMPORTED WHOLE) for each heading.
+META-END is the end of its planning line and property drawer.
+IMPORTED is non-nil in an event that came from the calendar, and
+WHOLE if `org-caldav--export-whole-regexp' matches in its entry."
+  (let ((case-fold-search nil)
+	headings)
+    (goto-char (point-min))
+    (while (re-search-forward org-outline-regexp-bol nil t)
+      (let* ((beg (match-beginning 0))
+	     (level (save-excursion
+		      (goto-char beg)
+		      (skip-chars-forward "*")))
+	     (drawer (org-caldav--skip-heading))
+	     (case-fold-search t))
+	(push (list beg level (point)
+		    (org-caldav--drawer-value "ICAL_EVENT" drawer)
+		    nil)
+	      headings)))
+    (setq headings (vconcat (nreverse headings)))
+    (let ((case-fold-search t))
+      (dotimes (i (length headings))
+	(goto-char (nth 0 (aref headings i)))
+	(setf (nth 4 (aref headings i))
+	      (re-search-forward org-caldav--export-whole-regexp
+				 (if (< (1+ i) (length headings))
+				     (nth 0 (aref headings (1+ i)))
+				   (point-max))
+				 t))))
+    headings))
+
+(defun org-caldav--trim-export (backend)
+  "Delete what cannot become an event from the copy that BACKEND exports.
+This is only to save time, as Org would otherwise process each entry
+of the file.  It keeps the text before the first heading, the entries
+that match `org-caldav--export-whole-regexp', and the heading and
+properties of their parents, which they can inherit.
+
+If tasks are exported, any entry can matter, so it deletes nothing."
+  (when (and (eq backend 'icalendar)
+	     (not org-icalendar-include-todo))
+    (save-excursion
+      (let* ((headings (org-caldav--export-headings))
+	     (n (length headings))
+	     (start (lambda (i)
+		      (if (< i n) (nth 0 (aref headings i)) (point-max))))
+	     (gone (make-vector n nil))
+	     (kept (make-vector n nil))
+	     ranges)
+	;; An inline task ends where no heading shows it.
+	(unless (and (featurep 'org-inlinetask)
+		     (cl-some (lambda (h) (>= (nth 1 h) org-inlinetask-min-level))
+			      headings))
+	  ;; An imported event goes with its whole subtree, as in
+	  ;; `org-caldav-skip-function'.
+	  (let ((i 0))
+	    (while (< i n)
+	      (if (not (nth 3 (aref headings i)))
+		  (setq i (1+ i))
+		(let ((level (nth 1 (aref headings i)))
+		      (j (1+ i)))
+		  (aset gone i t)
+		  (while (and (< j n) (> (nth 1 (aref headings j)) level))
+		    (aset gone j t)
+		    (setq j (1+ j)))
+		  (push (cons (funcall start i) (funcall start j)) ranges)
+		  (setq i j)))))
+	  (let (parents)
+	    (dotimes (i n)
+	      (unless (aref gone i)
+		(while (and parents
+			    (>= (nth 1 (aref headings (car parents)))
+				(nth 1 (aref headings i))))
+		  (pop parents))
+		(when (nth 4 (aref headings i))
+		  (aset kept i 'whole)
+		  (dolist (parent parents)
+		    (unless (aref kept parent)
+		      (aset kept parent 'heading))))
+		(push i parents))))
+	  (dotimes (i n)
+	    (unless (or (aref gone i) (eq (aref kept i) 'whole))
+	      (let ((from (if (aref kept i)
+			      (nth 2 (aref headings i))
+			    (funcall start i)))
+		    (to (funcall start (1+ i))))
+		(when (< from to)
+		  (push (cons from to) ranges)))))
+	  ;; From the end, so that the other positions stay valid.
+	  (dolist (range (sort ranges (lambda (a b) (> (car a) (car b)))))
+	    (delete-region (car range) (cdr range))))))))
 
 (defun org-caldav-get-uid ()
   "Get UID for event in current buffer."
@@ -2397,6 +2664,9 @@ Do nothing if LEVEL is larger than `org-caldav-debug-level'."
   (unless (or (null org-caldav-debug-level)
 	      (> level org-caldav-debug-level))
     (with-current-buffer (get-buffer-create org-caldav-debug-buffer)
+      (goto-char (point-max))
+      (when org-caldav--sync-start-time
+	(insert (format "[+%6.2fs] " (- (float-time) org-caldav--sync-start-time))))
       (dolist (cur objects)
 	(if (stringp cur)
 	    (insert cur)
