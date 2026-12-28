@@ -14,7 +14,7 @@
 @finalout
 @titlepage
 @title org-caldav
-@author Jack Kamm
+@author Valentin Leon
 @end titlepage
 
 @contents
@@ -52,9 +52,14 @@ Advanced configuration
 * Syncing deletions::
 * Storing authentication information in authinfo/netrc::
 * Syncing with more than one calendar::
+* Syncing in the background::
 * Customizing the inbox::
 * Syncing TODOs between Org and CalDav::
 * Behavior of recurring TODO deadlines without a start time::
+
+Syncing in the background
+
+* Changes and errors during the sync::
 
 Compatible CalDav servers
 
@@ -235,6 +240,7 @@ entries.
 * Syncing deletions::
 * Storing authentication information in authinfo/netrc::
 * Syncing with more than one calendar::
+* Syncing in the background::
 * Customizing the inbox::
 * Syncing TODOs between Org and CalDav::
 * Behavior of recurring TODO deadlines without a start time::
@@ -368,6 +374,28 @@ org-caldav-url@comma{} since the key :url isn't specified. The calendar
 'play.org'@comma{} @emph{unless} there's the string 'soccer' in the heading@comma{} and
 and inbox is 'fromstuff.org'. See the doc-string of
 @code{org-caldav-calendars} for more details on which keys you can use.
+
+@node Syncing in the background
+@section Syncing in the background
+
+A sync normally blocks Emacs until the server has answered every request. With
+
+@lisp
+(setq org-caldav-background t)
+@end lisp
+
+@code{org-caldav-sync} returns at once@comma{} and Emacs stays usable. The program @code{curl} sends the requests@comma{} and a second Emacs exports a copy of your Org files. Your Emacs only applies the result. If you type meanwhile@comma{} it undoes its changes and tries again once it is idle for @code{org-caldav-background-idle-delay} seconds.
+
+@menu
+* Changes and errors during the sync::
+@end menu
+
+@node Changes and errors during the sync
+@subsection Changes and errors during the sync
+
+If you edit the Org files during the sync@comma{} or if the calendar changes@comma{} the sync starts over with the new data. If the server does not answer@comma{} the sync ends@comma{} and the next one sends what is missing. @code{M-x org-caldav-background-cancel} ends a sync in progress.
+
+The second Emacs gets your Org options@comma{} but not the functions in your init file. If the export needs one of them@comma{} your own Emacs exports the files. Calendars that use OAuth2 always sync in the foreground.
 
 @node Customizing the inbox
 @section Customizing the inbox

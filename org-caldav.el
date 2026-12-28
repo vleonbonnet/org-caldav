@@ -47,6 +47,7 @@
 
 (declare-function oauth2-url-retrieve-synchronously "ext:oauth2" (&rest args))
 (declare-function oauth2-auth-and-store "ext:oauth2" (&rest args))
+(declare-function org-caldav-background-sync "org-caldav-background" (&optional interactive bindings))
 (defvar org-agenda-skip-function-global)
 (defvar org-inlinetask-min-level)
 
@@ -267,6 +268,14 @@ A request left without an answer signals `org-caldav-no-answer', and
 ends the sync it belongs to.  This does not apply with OAuth2."
   :type '(choice (number :tag "Seconds") (const :tag "Wait forever" nil)))
 
+(defcustom org-caldav-background nil
+  "Whether \\[org-caldav-sync] leaves Emacs usable while it runs.
+If non-nil, curl sends the requests and a second Emacs exports the Org
+files, so Emacs only stops to apply the changes.  Calendars that use
+OAuth2 are still synced in the foreground.  See
+`org-caldav-background-sync'."
+  :type 'boolean)
+
 (defcustom org-caldav-calendar-preamble
   "BEGIN:VCALENDAR\nPRODID:-//emacs//org-caldav//EN\nVERSION:2.0\nCALSCALE:GREGORIAN\n"
   "Preamble used for iCalendar events.
@@ -446,6 +455,14 @@ and  action = {org->cal, cal->org, error:org->cal, error:cal->org}.")
 (defvar org-caldav--unanswered nil
   "During a sync, a list whose car is non-nil once a request got no answer.
 Nil outside of a sync.")
+
+(defvar org-caldav--prepared nil
+  "What a sync uses instead of asking the server and exporting, or nil.
+This is a plist with these keys:
+  :request  Function that answers a request, called with the
+            arguments of `org-caldav-url-retrieve-synchronously'.
+  :etags    What `org-caldav-get-event-etag-list' returns.
+  :ics      The Org files as iCalendar text.")
 
 (defvar org-caldav--entries nil
   "During a sync, the value of `org-caldav--read-entries'.")
@@ -633,6 +650,9 @@ This will switch to OAuth2 if necessary."
     (url &optional request-method request-data extra-headers)
   "Internal helper function for `org-caldav-url-retrieve-synchronously'."
   (cond
+   (org-caldav--prepared
+    (funcall (plist-get org-caldav--prepared :request)
+	     url request-method request-data extra-headers))
    ((org-caldav-use-oauth2)
     (oauth2-url-retrieve-synchronously
      (org-caldav-retrieve-oauth2-token org-caldav-url org-caldav-calendar-id)
@@ -761,6 +781,8 @@ Also sets `org-caldav-empty-calendar' if calendar is empty."
   "Return list of events with associated etag from remote calendar.
 Return list with elements (uid . etag)."
   (cond
+   (org-caldav--prepared
+    (copy-tree (plist-get org-caldav--prepared :etags)))
    (org-caldav-empty-calendar nil)
    (t
     (let ((output (org-caldav-url-dav-get-properties
@@ -1418,9 +1440,15 @@ Its messages go to the debug buffer."
 
 ;;;###autoload
 (defun org-caldav-sync ()
-  "Sync Org with calendar."
+  "Sync Org with calendar.
+See `org-caldav-background' for a sync that leaves Emacs usable."
   (interactive)
-  (org-caldav--sync-in-foreground))
+  ;; A sync aborted in the foreground can only be resumed there.
+  (if (and org-caldav-background
+	   (not org-caldav-event-list)
+	   (not (org-caldav-use-oauth2)))
+      (org-caldav-background-sync (called-interactively-p 'any))
+    (org-caldav--sync-in-foreground)))
 
 (defun org-caldav--sync-in-foreground ()
   "Sync Org with calendar, and wait until it is done."
@@ -2415,7 +2443,12 @@ match org-caldav-skip-conditions."
 (defun org-caldav-generate-ics ()
   "Generate ICS file from `org-caldav-files'.
 Returns buffer containing the ICS file."
-  (org-caldav--export))
+  (if org-caldav--prepared
+      (with-current-buffer (get-buffer-create " *org-caldav-ics*")
+	(erase-buffer)
+	(insert (plist-get org-caldav--prepared :ics))
+	(current-buffer))
+    (org-caldav--export)))
 
 (defun org-caldav--export ()
   "Export the Org files to a buffer with iCalendar text, and return it."

@@ -262,6 +262,25 @@ org-caldav-url, since the key :url isn't specified. The calendar
 and inbox is 'fromstuff.org'. See the doc-string of
 ~org-caldav-calendars~ for more details on which keys you can use.
 
+** Syncing in the background
+:PROPERTIES:
+:CUSTOM_ID: sync-background
+:END:
+
+A sync normally blocks Emacs until the server has answered every request. With
+
+#+begin_src emacs-lisp
+(setq org-caldav-background t)
+#+end_src
+
+~org-caldav-sync~ returns at once, and Emacs stays usable. The program ~curl~ sends the requests, and a second Emacs exports a copy of your Org files. Your Emacs only applies the result. If you type meanwhile, it undoes its changes and tries again once it is idle for ~org-caldav-background-idle-delay~ seconds.
+
+*** Changes and errors during the sync
+
+If you edit the Org files during the sync, or if the calendar changes, the sync starts over with the new data. If the server does not answer, the sync ends, and the next one sends what is missing. ~M-x org-caldav-background-cancel~ ends a sync in progress.
+
+The second Emacs gets your Org options, but not the functions in your init file. If the export needs one of them, your own Emacs exports the files. Calendars that use OAuth2 always sync in the foreground.
+
 ** Customizing the inbox
 :PROPERTIES:
 :CUSTOM_ID: custom-inbox
