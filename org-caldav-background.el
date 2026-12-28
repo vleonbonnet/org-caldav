@@ -85,6 +85,9 @@
   (confirmed nil :documentation "UIDs whose writes the server confirmed.")
   (outdated nil :documentation "Non-nil if others changed the calendar meanwhile."))
 
+;; Not in Emacs 27.
+(defvar inhibit-interaction)
+
 (defvar org-caldav-background--run nil
   "The background sync in progress, or nil.")
 
@@ -313,12 +316,14 @@ again, up to `org-caldav-retry-attempts' times.  TRY counts them."
 
 (defun org-caldav-background--process (run command buffer input callback)
   "Start COMMAND for RUN, with its output in BUFFER.
-Send INPUT to its standard input.  When it ends, kill BUFFER and call
-CALLBACK with the exit status and the output."
+Send INPUT to its standard input.  If INPUT is a function, it is the
+process filter, and the standard input stays open.  When COMMAND ends,
+kill BUFFER and call CALLBACK with the exit status and the output."
   (let ((process
          (make-process
           :name "org-caldav" :buffer buffer :command command
           :connection-type 'pipe :coding '(binary . utf-8-unix) :noquery t
+          :filter (and (functionp input) input)
           :sentinel
           (lambda (process _event)
             (unless (process-live-p process)
@@ -331,11 +336,11 @@ CALLBACK with the exit status and the output."
                 (org-caldav-background--do
                  run (lambda () (funcall callback status output)))))))))
     (push process (org-caldav-background--processes run))
-    ;; The program may have ended already.
-    (ignore-errors
-      (when input
-        (process-send-string process input))
-      (process-send-eof process))))
+    (unless (functionp input)
+      ;; The program may have ended already.
+      (ignore-errors
+        (process-send-string process input)
+        (process-send-eof process)))))
 
 (defun org-caldav-background--check-status (status url &rest accepted)
   "Signal an error if STATUS, the answer for URL, is not a success.
@@ -541,30 +546,29 @@ An option whose value cannot be read back is left out."
               ((assq 'provide (cdr (assoc file load-history)))))
     file))
 
-(defun org-caldav-background--foreign-link (&rest _)
-  "Stand for the export function of a link that only the main Emacs has."
-  (signal 'org-caldav-background-foreign nil))
-
-(defun org-caldav-background--link-types ()
-  "Return an alist from type of link to its export function."
-  (mapcar (lambda (link)
-            (let ((function (plist-get (cdr link) :export)))
-              (cons (car link)
-                    (if (or (null function)
-                            (org-caldav-background--library function))
-                        function
-                      #'org-caldav-background--foreign-link))))
-          org-link-parameters))
+(defun org-caldav-background--links ()
+  "Return an alist from type of link to its export function.
+The function is t if it is not from Org, so only this Emacs has it."
+  (let ((org (file-name-directory (symbol-file 'org-version 'defun))))
+    (mapcar (lambda (link)
+              (let* ((function (plist-get (cdr link) :export))
+                     (library (org-caldav-background--library function)))
+                (cons (car link)
+                      (if (or (null function)
+                              (and library
+                                   (equal (file-name-directory library) org)))
+                          function
+                        t))))
+            org-link-parameters)))
 
 (defun org-caldav-background--write-job (directory)
   "Write to DIRECTORY what a second Emacs needs for the export.
-Return the files with Lisp code that it has to load.  Signal an error
-if it cannot do the export."
+Signal an error if it cannot do the export."
   (let* ((hooks `((org-export-before-processing-functions
                    . ,org-export-before-processing-functions)
                   (org-export-before-parsing-functions
                    . ,org-export-before-parsing-functions)))
-         (links (org-caldav-background--link-types))
+         (links (org-caldav-background--links))
          (libraries
           (delete-dups
            (append
@@ -595,13 +599,21 @@ if it cannot do the export."
         (pcase-dolist (`(,symbol . ,value)
                        `(,@(org-caldav-background--options)
                          ,@hooks
+                         ;; A library may need others, from any directory.
+                         (load-path
+                          . ,(delete-dups
+                              (append
+                               (mapcar #'file-name-directory
+                                       `(,(symbol-file 'org-version 'defun)
+                                         ,(symbol-file 'org-caldav--export 'defun)
+                                         ,@libraries))
+                               (remq nil load-path))))
                          (user-full-name . ,user-full-name)
                          (org-caldav-background--job
                           . (:files ,(nreverse files) :links ,links
                                     :libraries ,libraries))))
           (prin1 `(set-default ',symbol ',value) (current-buffer))
-          (insert "\n"))))
-    libraries))
+          (insert "\n"))))))
 
 (defun org-caldav-background--start-export (run)
   "Export the Org files of RUN in a second Emacs."
@@ -609,26 +621,21 @@ if it cannot do the export."
   (setf (org-caldav-background--exported run) nil)
   (condition-case err
       (let* ((directory (file-name-as-directory (make-temp-file "org-caldav-" t)))
-             (libraries (progn
-                          (setf (org-caldav-background--directory run) directory)
-                          (org-caldav-background--write-job directory)))
              (default-directory directory)
              (process-environment (cons "EMACSLOADPATH" process-environment))
              timer)
+        (setf (org-caldav-background--directory run) directory)
+        (org-caldav-background--write-job directory)
         (org-caldav-background--process
          run
          `(,(expand-file-name invocation-name invocation-directory)
            "-Q" "--batch"
-           ,@(mapcan
-              (lambda (file) (list "-L" (file-name-directory file)))
-              (delq nil `(,(symbol-file 'org-version 'defun)
-                          ,(symbol-file 'org-caldav--export 'defun)
-                          ,@libraries)))
            "-l" ,(expand-file-name "job.el" directory)
            "-l" "org-caldav-background"
            "-f" "org-caldav-background-export-batch"
            ,(expand-file-name "result.el" directory))
-         (generate-new-buffer " *org-caldav-export*") nil
+         (generate-new-buffer " *org-caldav-export*")
+         (org-caldav-background--answer-filter run)
          (lambda (status output)
            (cancel-timer timer)
            (setf (org-caldav-background--timers run)
@@ -642,6 +649,60 @@ if it cannot do the export."
                         org-caldav-background--export-timeout)))))
     (org-caldav-background-foreign
      (org-caldav-background--export-here run (error-message-string err)))))
+
+(defconst org-caldav-background--question "org-caldav-question: "
+  "Start of a line with a question of the second Emacs.")
+
+(defun org-caldav-background--encode (object)
+  "Return OBJECT as a line of ASCII text."
+  (let ((print-length nil)
+        (print-level nil))
+    (base64-encode-string
+     (encode-coding-string (prin1-to-string object) 'utf-8-emacs-unix) t)))
+
+(defun org-caldav-background--decode (line)
+  "Return the object that `org-caldav-background--encode' turned into LINE."
+  (read (decode-coding-string (base64-decode-string line) 'utf-8-emacs-unix)))
+
+(defun org-caldav-background--answer-filter (run)
+  "Return a process filter that answers the questions of the export of RUN."
+  (lambda (process output)
+    (let (questions)
+      (when (buffer-live-p (process-buffer process))
+        (with-current-buffer (process-buffer process)
+          (goto-char (point-max))
+          (insert output)
+          (goto-char (point-min))
+          (while (re-search-forward
+                  (concat "^" org-caldav-background--question "\\(.*\\)\n") nil t)
+            (push (match-string 1) questions)
+            (replace-match ""))))
+      (dolist (question (nreverse questions))
+        (org-caldav-background--do
+         run
+         (lambda ()
+           (let ((answer (apply #'org-caldav-background--export-link
+                                (org-caldav-background--decode question))))
+             ;; The second Emacs may have ended meanwhile.
+             (ignore-errors
+               (process-send-string
+                process
+                (concat (org-caldav-background--encode answer) "\n"))))))))))
+
+(defun org-caldav-background--export-link (type path description backend)
+  "Export the link of TYPE to PATH for the second Emacs.
+DESCRIPTION is the exported description, and BACKEND that of the
+export.  Return (t . TEXT), or (nil . MESSAGE) after an error.  TEXT is
+nil if Org has to export the link itself."
+  (let ((function (plist-get (cdr (assoc type org-link-parameters)) :export)))
+    (condition-case err
+        (with-temp-buffer
+          (let ((text (condition-case nil
+                          (funcall function path description backend nil)
+                        (wrong-number-of-arguments
+                         (funcall function path description backend)))))
+            (cons t (and text (substring-no-properties text)))))
+      (error (cons nil (error-message-string err))))))
 
 (defun org-caldav-background--export-done (run status output)
   "Read the result of the export for RUN.
@@ -697,6 +758,24 @@ STATUS and OUTPUT are those of the second Emacs."
 (defvar org-caldav-background--job nil
   "In the second Emacs, a plist that says what to export.")
 
+(defun org-caldav-background--ask (type path description backend)
+  "In the second Emacs, have the main one export the link of TYPE to PATH.
+DESCRIPTION and BACKEND are as for the export function of a link."
+  (princ (concat org-caldav-background--question
+                 (org-caldav-background--encode
+                  (list type path
+                        (and description (substring-no-properties description))
+                        backend))
+                 "\n")
+         #'external-debugging-output)
+  (pcase-let ((`(,done . ,text)
+               (org-caldav-background--decode
+                (let ((inhibit-interaction nil))
+                  (read-from-minibuffer "")))))
+    (unless done
+      (error "Link %s:%s: %s" type path text))
+    text))
+
 (defun org-caldav-background--heading-ids ()
   "Return a list with (POSITION . ID) for each heading of the buffer."
   (let ((case-fold-search t)
@@ -745,11 +824,18 @@ Write nothing outside of DIRECTORY."
         org-caldav-background nil
         create-lockfiles nil
         auto-save-default nil
-        enable-local-variables :safe)
+        enable-local-variables :safe
+        ;; The standard input is for answers, and nobody sees a prompt.
+        inhibit-interaction t)
   (dolist (library (plist-get org-caldav-background--job :libraries))
     (load library nil t))
   (pcase-dolist (`(,type . ,export) (plist-get org-caldav-background--job :links))
-    (org-link-set-parameters type :export export))
+    (org-link-set-parameters
+     type :export
+     (if (or (null export) (and (not (eq export t)) (fboundp export)))
+         export
+       (lambda (path description backend _info)
+         (org-caldav-background--ask type path description backend)))))
   (let* ((buffers
           (mapcar
            (pcase-lambda (`(,name ,copy))

@@ -279,7 +279,7 @@ A sync normally blocks Emacs until the server has answered every request. With
 
 If you edit the Org files during the sync, or if the calendar changes, the sync starts over with the new data. If the server does not answer, the sync ends, and the next one sends what is missing. ~M-x org-caldav-background-cancel~ ends a sync in progress.
 
-The second Emacs gets your Org options, but not the functions in your init file. If the export needs one of them, your own Emacs exports the files. Calendars that use OAuth2 always sync in the foreground.
+The second Emacs gets your Org options, but not the functions in your init file. It asks your Emacs for the text of links that only your Emacs can export. If the export needs another function from your init file, your Emacs exports the files itself. Calendars that use OAuth2 always sync in the foreground.
 
 ** Customizing the inbox
 :PROPERTIES:

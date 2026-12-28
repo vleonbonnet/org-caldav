@@ -610,6 +610,70 @@ sync state on disk."
       (should (org-caldav-test-event "one"))
       (should (string-match-p "Exporting in this Emacs" (org-caldav-test-debug-text))))))
 
+(ert-deftest org-caldav-background-export-links ()
+  "The second Emacs asks for the links that only this Emacs can export."
+  (org-caldav-test-with-calendar
+      (concat "* Meeting\n:PROPERTIES:\n:ID: one\n:END:\n<2030-01-01 Tue 10:00-11:00>\n"
+              "[[mine:a b][Café \\ \"x\"]], [[mine:none]], [[old:y]] and [[plain:z][the rest]].\n")
+    (let* ((asked nil)
+           (org-link-parameters
+            `(("mine" :export ,(lambda (path description backend _info)
+                                 (push path asked)
+                                 (and description
+                                      (format "<%s|%s|%s>" path description backend))))
+              ("old" :export ,(lambda (path _description _backend)
+                                (concat "old-" path)))
+              ("plain" :export ,(lambda (&rest _) nil))
+              ,@org-link-parameters)))
+      (org-link-make-regexps)
+      (unwind-protect
+          (progn
+            (org-caldav-test-sync)
+            (should-not (string-match-p "Exporting in this Emacs" (org-caldav-test-debug-text)))
+            (should (equal (reverse asked) '("a b" "none")))
+            (let ((event (replace-regexp-in-string
+                          "\r?\n " "" (org-caldav-test-event "one"))))
+              (should (string-match-p "<a b|Café" event))
+              (should (string-match-p "old-y" event))
+              (should (string-match-p "the rest" event))))
+        (org-link-make-regexps)))))
+
+(ert-deftest org-caldav-background-export-link-error ()
+  "A link that cannot be exported brings the export back here."
+  (org-caldav-test-with-calendar
+      (concat "* Meeting\n:PROPERTIES:\n:ID: one\n:END:\n"
+              "<2030-01-01 Tue 10:00-11:00>\n[[mine:x]]\n")
+    (let ((org-link-parameters
+           `(("mine" :export ,(lambda (_path _description _backend info)
+                                (if info "from here" (error "No information"))))
+             ,@org-link-parameters)))
+      (org-link-make-regexps)
+      (unwind-protect
+          (progn
+            (org-caldav-test-sync)
+            (should (string-match-p "Exporting in this Emacs.*No information"
+                                    (org-caldav-test-debug-text)))
+            (should (string-match-p "from here" (org-caldav-test-event "one"))))
+        (org-link-make-regexps)))))
+
+(ert-deftest org-caldav-background-export-prompt ()
+  "A prompt in the second Emacs ends its export at once."
+  (org-caldav-test-with-calendar org-caldav-test-meeting
+    (let* ((library (expand-file-name "caldav-test-prompt.el" org-caldav-save-directory))
+           (load-path (cons (file-name-directory library) load-path)))
+      (write-region
+       (concat ";;; -*- lexical-binding: t; -*-\n(defun caldav-test-prompt (&rest _) (when noninteractive (unless (get 'caldav-test-prompt 'here) (y-or-n-p \"Sure? \"))))\n"
+               "(provide 'caldav-test-prompt)\n")
+       nil library nil 'silent)
+      (load library nil t)
+      (put 'caldav-test-prompt 'here t)
+      (let ((org-export-before-parsing-functions '(caldav-test-prompt))
+            (start (float-time)))
+        (org-caldav-test-sync)
+        (should (< (- (float-time) start) 20))
+        (should (string-match-p "Exporting in this Emacs" (org-caldav-test-debug-text)))
+        (should (org-caldav-test-event "one"))))))
+
 (ert-deftest org-caldav-background-bindings ()
   "Settings given for one sync are in effect in all of its steps."
   (org-caldav-test-with-calendar org-caldav-test-meeting
