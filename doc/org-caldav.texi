@@ -14,7 +14,7 @@
 @finalout
 @titlepage
 @title org-caldav
-@author Valentin Leon
+@author Jack Kamm
 @end titlepage
 
 @contents
