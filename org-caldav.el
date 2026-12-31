@@ -467,6 +467,10 @@ This is a plist with these keys:
 (defvar org-caldav--entries nil
   "During a sync, the value of `org-caldav--read-entries'.")
 
+(defvar org-caldav--kept-entries nil
+  "UIDs of the events whose entry was kept because it has children.
+There was a warning about each of them in this session.")
+
 (defvar org-caldav--sync-start-time nil
   "Time at which the current sync started, or nil outside of a sync.")
 
@@ -2141,6 +2145,44 @@ which can only be synced to calendar. Ignoring." uid))
 		   (org-entry-beginning-position)
 		   (org-entry-end-position))))))))
 
+(defun org-caldav--has-children-p (marker)
+  "Return non-nil if the Org entry at MARKER has children."
+  (org-with-point-at marker
+    (let ((level (org-current-level)))
+      (and (outline-next-heading)
+	   (> (org-current-level) level)))))
+
+(defun org-caldav--keep-entries (requested)
+  "Keep the entries with children of events deleted in the calendar.
+Without their parent, the children would belong to the entry before it.
+
+REQUESTED are the events that this sync asked the server for.  If the
+server listed one of them but did not have it, the next sync asks for
+it again.  The others are ignored from now on."
+  (let (names)
+    (dolist (cur (org-caldav-filter-events 'deleted-in-cal))
+      (let* ((uid (car cur))
+	     (marker (org-id-find uid t)))
+	(when marker
+	  (when (org-caldav--has-children-p marker)
+	    (org-caldav-debug-print
+	     1 (format "Event UID %s: Deleted in Cal, but its entry has children. \
+Keeping it." uid))
+	    (unless (member uid org-caldav--kept-entries)
+	      (push uid org-caldav--kept-entries)
+	      (push (concat "  - " (org-entry-get marker "ITEM")) names))
+	    (if (memq cur requested)
+		(org-caldav--import-failed cur '(error "Not on the server"))
+	      (org-caldav-event-set-status cur 'ignored)))
+	  (set-marker marker nil))))
+    (when names
+      (display-warning
+       'org-caldav
+       (format "These events are gone from the calendar, but their Org entries \
+have children:\n%s\nDelete the entries yourself if you do not need them."
+	       (string-join (nreverse names) "\n"))
+       :warning))))
+
 (defun org-caldav-update-events-in-org ()
   "Update events in Org files."
   (org-caldav-debug-print 1 "=== Updating events in Org")
@@ -2156,7 +2198,9 @@ which can only be synced to calendar. Ignoring." uid))
 	   (lambda ()
 	     (org-caldav--update-event-in-org cur counter (length events))))
 	(org-caldav-no-answer (signal (car err) (cdr err)))
-	(error (org-caldav--import-failed cur err)))))
+	(error (org-caldav--import-failed cur err))))
+    (unless (eq org-caldav-delete-org-entries 'never)
+      (org-caldav--keep-entries events)))
   ;; (Maybe) delete entries which were deleted in calendar.
   (unless (eq org-caldav-delete-org-entries 'never)
     (dolist (cur (org-caldav-filter-events 'deleted-in-cal))
