@@ -216,11 +216,18 @@ Can be one of the following symbols:
 
 ask = Ask for before deletion (default)
 never = Never delete Org entries
-always = Always delete"
+always = Always delete
+deactivate = Never delete, but make the timestamps inactive
+
+Except with `never', these entries stay too, with inactive timestamps: an
+entry with children, one in a file that is not synced, and an imported
+one that you keep when asked.  Once the event is back, the timestamps are
+active again."
   :type '(choice
           (const :tag "Ask before deletion" ask)
           (const :tag "Never delete Org entries" never)
-          (const :tag "Always delete" always)))
+          (const :tag "Always delete" always)
+          (const :tag "Only make the timestamps inactive" deactivate)))
 
 (defcustom org-caldav-delete-calendar-entries 'ask
   "Whether entries deleted in Org may be deleted in calendar.
@@ -237,11 +244,14 @@ never = Never delete calendar entries"
 (defcustom org-caldav-max-deletions nil
   "Number of events that a sync may delete on each side, or nil for no limit.
 An incomplete answer of the server, or an Org file that is not what it
-should be, makes events look deleted that are not.  With a limit, a
-sync that would delete more events from the calendar, or more entries
-from Org, shows a warning and ends with an error before it changes
-either side.  It does so again until the events are back, or until
-\\[org-caldav-sync-allow-deletions] allows it to delete them.
+should be, makes events look deleted that are not.
+
+With a limit, a sync that would delete more events from the calendar
+shows a warning and ends with an error before it changes either side.
+One that would delete more entries from Org shows a warning, keeps these
+entries and does the rest.  If most events are gone from the calendar, it
+ends as well.  All this happens again until the events are back, or until
+\\[org-caldav-sync-allow-deletions] allows the sync to delete them.
 
 The limit applies to each calendar of `org-caldav-calendars', and also
 to deletions that you would be asked about."
@@ -473,15 +483,20 @@ synced calendar. Used to properly resume an interupted attempt.")
   "The event list database.
 This is an alist with elements
   (uid md5 etag sequence status).
-It will be saved to disk between sessions.")
+It will be saved to disk between sessions.  The next sync finds each
+status anew, except for these two:
+  ignored  The event is not synced.
+  gone     The event is not in the calendar anymore, but its entry stays.")
 
 (defvar org-caldav-sync-result nil
   "Result from last synchronization.
 Contains an alist with entries
   (calendar-id uid status action)
 
-with status = {new,changed,deleted}-in-{org,cal} or new-timestamps
-and  action = {org->cal, cal->org, error:org->cal, error:cal->org}.")
+with status = {new,changed,deleted}-in-{org,cal}, back-in-cal, not-listed
+or new-timestamps
+and  action = {org->cal, cal->org, error:org->cal, error:cal->org,
+removed-from-org, removed-from-cal, kept-in-org, deactivated}.")
 
 (define-error 'org-caldav-no-answer "No answer from the CalDAV server")
 
@@ -503,6 +518,17 @@ This is a plist with these keys:
 
 (defvar org-caldav--allow-deletions nil
   "Non-nil during a sync without the limit of `org-caldav-max-deletions'.")
+
+(defvar org-caldav--gone-events nil
+  "The events that the sync is about to ask for, as the calendar lost them.")
+
+(defvar org-caldav--changed-buffers nil
+  "Buffers of files that are not synced, but that the sync changed.
+The sync saves them, unless they had other changes before.")
+
+(defvar org-caldav--global-settings nil
+  "What the current calendar of `org-caldav-calendars' has its own value for.
+This is an alist from variables to their global values.")
 
 (defvar org-caldav--kept-entries nil
   "UIDs of the events whose entry was kept because it has children.
@@ -901,10 +927,10 @@ If retrieve fails, do `org-caldav-retry-attempts' retries."
 	(cond
 	 ((looking-at "HTTP.*2[0-9][0-9]")
 	  (setq eventbuffer (current-buffer)))
-	 ((looking-at "HTTP.*404")
+	 ((looking-at "HTTP[^ ]* 4\\(?:04\\|10\\)")
 	  ;; Event does not exist on server — return nil.
 	  (org-caldav-debug-print
-	   1 (format "Event UID %s not found on server (404)." uid))
+	   1 (format "Event UID %s not found on server." uid))
 	  (setq counter org-caldav-retry-attempts))
 	 (t
 	  ;; Other HTTP error — retry.
@@ -1192,6 +1218,9 @@ Are you really sure? ")))
 	  (push (list org-caldav-calendar-id
 		      uid 'new-in-org 'error:double-entry)
 		org-caldav-sync-result))
+	 ((eq (org-caldav-event-status event) 'gone)
+	  (org-caldav-debug-print 1
+	   (format "Org UID %s: Not in Cal anymore" uid)))
 	 (t
 	  (org-caldav-debug-print 1
 	   (format "Org UID %s: Synced" uid))
@@ -1199,35 +1228,39 @@ Are you really sure? ")))
     ;; Mark events deleted in Org (but not imported events skipped
     ;; from the ICS export — those still exist in the org file).
     (dolist (cur (org-caldav-filter-events nil))
-      (let* ((entry (gethash (car cur) (org-caldav--entries)))
-	     ;; An event refiled to a file that is not synced.
-	     (marker (unless entry (org-id-find (car cur) t)))
-	     (imported (or (nth 1 entry)
-			   (when marker
-			     (prog1 (org-entry-get marker "ICAL_EVENT")
-			       (when (markerp marker) (set-marker marker nil)))))))
-	(cond
-	 (imported
-	  (org-caldav-debug-print
-	   1 (format "Cal UID %s: Imported, keeping" (car cur)))
-	  (org-caldav-event-set-status cur 'synced))
-	 ((and org-caldav-verify-org-deletions
-	       (org-caldav--id-in-files-p (car cur)))
-	  (org-caldav-debug-print
-	   1 (format "Cal UID %s: Not exported, but its ID is in Org, keeping"
-		     (car cur)))
-	  (org-caldav-event-set-status cur 'synced))
-	 (t
-	  (org-caldav-debug-print
-	   1 (format "Cal UID %s: Deleted in Org" (car cur)))
-	  (org-caldav-event-set-status cur 'deleted-in-org)))))))
+      (cond
+       ((org-caldav--imported-p (car cur))
+	(org-caldav-debug-print
+	 1 (format "Cal UID %s: Imported, keeping" (car cur)))
+	(org-caldav-event-set-status cur 'synced))
+       ((and org-caldav-verify-org-deletions
+	     (org-caldav--id-in-files-p (car cur)))
+	(org-caldav-debug-print
+	 1 (format "Cal UID %s: Not exported, but its ID is in Org, keeping"
+		   (car cur)))
+	(org-caldav-event-set-status cur 'synced))
+       (t
+	(org-caldav-debug-print
+	 1 (format "Cal UID %s: Deleted in Org" (car cur)))
+	(org-caldav-event-set-status cur 'deleted-in-org))))))
+
+(defun org-caldav--imported-p (uid)
+  "Return non-nil if the entry of the event UID was imported."
+  (if-let* ((entry (gethash uid (org-caldav--entries))))
+      (nth 1 entry)
+    ;; An event refiled to a file that is not synced.
+    (when-let* ((marker (org-id-find uid t)))
+      (prog1 (org-entry-get marker "ICAL_EVENT")
+	(set-marker marker nil)))))
 
 (defun org-caldav-update-eventdb-from-cal ()
   "Update event database from calendar."
   (org-caldav-debug-print 1 "=== Updating EventDB from Cal")
   (let ((events (org-caldav-get-event-etag-list))
+	(listed (make-hash-table :test #'equal))
 	dbentry)
     (dolist (cur events)
+      (puthash (car cur) t listed)
       ;; Search entry in database.
       (setq dbentry (org-caldav-search-event (car cur)))
       (cond
@@ -1235,9 +1268,19 @@ Are you really sure? ")))
 	;; Event is not yet in database, so add it.
 	(org-caldav-debug-print 1
 	 (format "Cal UID %s: New" (car cur)))
-	(org-caldav-add-event (car cur) nil (cdr cur) nil 'new-in-cal))
+	(org-caldav-add-event (car cur) nil (cdr cur) nil
+			      ;; It can come from another calendar.
+			      (if (nth 1 (gethash (car cur) (org-caldav--entries)))
+				  'back-in-cal
+				'new-in-cal)))
        ((eq (org-caldav-event-status dbentry) 'ignored)
 	(org-caldav-debug-print 1 (format "Cal UID %s: Ignored." (car cur))))
+       ((eq (org-caldav-event-status dbentry) 'gone)
+	(org-caldav-debug-print 1 (format "Cal UID %s: Back again" (car cur)))
+	(org-caldav-event-set-etag dbentry (cdr cur))
+	(org-caldav-event-set-status
+	 dbentry
+	 (if (org-caldav--entry-gone-p (car cur)) 'new-in-cal 'back-in-cal)))
        ((or (eq (org-caldav-event-status dbentry) 'changed-in-org)
 	    (eq (org-caldav-event-status dbentry) 'deleted-in-org))
 	(let* ((marker (org-id-find (car cur) t))
@@ -1282,10 +1325,21 @@ Are you really sure? ")))
        (t
 	(error "Unknown status; this is probably a bug."))))
     ;; Mark events deleted in cal.
-    (dolist (cur (org-caldav-filter-events 'in-org))
-      (org-caldav-debug-print 1
-       (format "Cal UID %s: Deleted in Cal" (car cur)))
-      (org-caldav-event-set-status cur 'deleted-in-cal))))
+    (dolist (cur org-caldav-event-list)
+      (when (and (not (gethash (car cur) listed))
+		 (pcase (org-caldav-event-status cur)
+		   ('in-org t)
+		   ;; Others are not in Org, or were left out of the export.
+		   ((or 'synced 'nil) (org-caldav--imported-p (car cur)))))
+	(org-caldav-debug-print 1
+	 (format "Cal UID %s: Deleted in Cal" (car cur)))
+	(org-caldav-event-set-status cur 'deleted-in-cal)))))
+
+(defun org-caldav--entry-md5 ()
+  "Return the MD5 of the Org entry at point, without its children."
+  (md5 (buffer-substring-no-properties
+	(org-entry-beginning-position)
+	(org-entry-end-position))))
 
 (defun org-caldav-generate-md5-for-org-entry (uid)
   "Find Org entry with UID and calculate its MD5."
@@ -1294,9 +1348,7 @@ Are you really sure? ")))
       (error "Could not find UID %s." uid))
     (with-current-buffer (marker-buffer marker)
       (goto-char (marker-position marker))
-      (md5 (buffer-substring-no-properties
-	    (org-entry-beginning-position)
-	    (org-entry-end-position))))))
+      (org-caldav--entry-md5))))
 
 (defun org-caldav-var-for-key (key)
   "Return associated global org-caldav variable for key KEY."
@@ -1379,12 +1431,19 @@ If RESUME is non-nil, try to resume."
 (defun org-caldav--call-with-calendar (calendar function)
   "Call FUNCTION with the settings of CALENDAR in effect.
 CALENDAR is a plist as described in `org-caldav-calendars', or nil."
-  (let (variables values)
-    (while calendar
-      (push (org-caldav-var-for-key (pop calendar)) variables)
-      (push (pop calendar) values))
-    (cl-progv variables values
-      (funcall function))))
+  ;; What CALENDAR leaves out is global, also while another one is in effect.
+  (cl-progv (mapcar #'car org-caldav--global-settings)
+      (mapcar #'cdr org-caldav--global-settings)
+    (let (variables values)
+      (while calendar
+	(push (org-caldav-var-for-key (pop calendar)) variables)
+	(push (pop calendar) values))
+      (let ((org-caldav--global-settings
+	     (mapcar (lambda (variable)
+		       (cons variable (and (boundp variable) (symbol-value variable))))
+		     variables)))
+	(cl-progv variables values
+	  (funcall function))))))
 
 (defun org-caldav--check-org-files ()
   "Offer to create the Org files to sync that do not exist."
@@ -1403,7 +1462,9 @@ CALENDAR is a plist as described in `org-caldav-calendars', or nil."
   "Find what changed since the last sync, and apply it on both sides.
 If RESUME is non-nil, only apply what the aborted sync found.  The
 caller saves the sync state."
-  (setq org-caldav--entries nil)
+  (setq org-caldav--entries nil
+	org-caldav--gone-events nil
+	org-caldav--changed-buffers nil)
   (unless resume
     (setq org-caldav-event-list nil
 	  org-caldav-previous-files nil
@@ -1419,7 +1480,7 @@ Are you sure you want to sync? "
 	(user-error "Sync aborted")))
     ;; Remove status in event list
     (dolist (cur org-caldav-event-list)
-      (unless (eq (org-caldav-event-status cur) 'ignored)
+      (unless (memq (org-caldav-event-status cur) '(ignored gone))
 	(org-caldav-event-set-status cur nil)))
     ;; Push local REPLY changes before the Org->Cal pipeline
     ;; runs, so the MD5 update prevents a spurious full export.
@@ -1616,7 +1677,7 @@ Should I try to resume? "))))
   (if (null org-caldav-sync-result)
       "org-caldav sync: no changes."
     (let ((cal->org 0) (org->cal 0) (reply 0) (timestamps 0)
-	  (deleted 0) (errors 0))
+	  (deleted 0) (deactivated 0) (kept 0) (errors 0))
       (dolist (entry org-caldav-sync-result)
 	(let ((action (nth 3 entry)))
 	  (cond
@@ -1630,6 +1691,10 @@ Should I try to resume? "))))
 	      (cl-incf org->cal)))
 	   ((memq action '(removed-from-org removed-from-cal))
 	    (cl-incf deleted))
+	   ((eq action 'deactivated)
+	    (cl-incf deactivated))
+	   ((eq action 'kept-in-org)
+	    (cl-incf kept))
 	   ((string-prefix-p "error" (symbol-name action))
 	    (cl-incf errors))
 	   (t nil))))
@@ -1644,6 +1709,10 @@ Should I try to resume? "))))
 	  (push (format "%d replied" reply) parts))
 	(when (> deleted 0)
 	  (push (format "%d deleted" deleted) parts))
+	(when (> deactivated 0)
+	  (push (format "%d made inactive" deactivated) parts))
+	(when (> kept 0)
+	  (push (format "%d not deleted" kept) parts))
 	(when (> errors 0)
 	  (push (format "%d errors" errors) parts))
 	(concat "org-caldav sync: "
@@ -2048,12 +2117,14 @@ The next sync tries again."
   (push (list org-caldav-calendar-id (car event)
 	      (org-caldav-event-status event) 'error:cal->org)
 	org-caldav-sync-result)
-  (if (eq (org-caldav-event-status event) 'new-in-cal)
-      ;; The sync state leaves these out.
-      (org-caldav-event-set-status event 'error)
-    ;; Differs from the etag in the calendar, as before the sync.
-    (org-caldav-event-set-etag event "")
-    (org-caldav-event-set-status event 'synced)))
+  (pcase (org-caldav-event-status event)
+    ;; The sync state leaves these out.
+    ('new-in-cal (org-caldav-event-set-status event 'error))
+    ('back-in-cal (org-caldav-event-set-status event 'gone))
+    (_
+     ;; Differs from the etag in the calendar, as before the sync.
+     (org-caldav-event-set-etag event "")
+     (org-caldav-event-set-status event 'synced))))
 
 (defun org-caldav--update-event-in-org (cur counter total)
   "Update the event CUR in Org, which is number COUNTER of TOTAL."
@@ -2065,7 +2136,10 @@ The next sync tries again."
 	(unless event-buf
 	  ;; Event was deleted from server — skip it.
 	  (message "Event UID %s no longer exists on server, skipping." uid)
-	  (org-caldav-event-set-status cur 'deleted-in-cal)
+	  (org-caldav-event-set-status
+	   cur (if (eq (org-caldav-event-status cur) 'back-in-cal)
+		   'gone
+		 'deleted-in-cal))
 	  (push (list org-caldav-calendar-id uid 'deleted-in-cal 'removed-from-cal)
 		org-caldav-sync-result)
 	  (throw 'next nil))
@@ -2161,6 +2235,8 @@ which can only be synced to calendar. Ignoring." uid))
                            `((marker . ,(org-id-find (car cur) t))))
 	  (when (null .marker)
 	    (error "Could not find UID %s." (car cur)))
+	  (when (eq (org-caldav-event-status cur) 'back-in-cal)
+	    (org-caldav--set-active cur .marker t))
 	  (with-current-buffer (marker-buffer .marker)
 	    (goto-char (marker-position .marker))
 	    (when org-caldav-backup-file
@@ -2262,20 +2338,41 @@ which can only be synced to calendar. Ignoring." uid))
 		   (org-entry-beginning-position)
 		   (org-entry-end-position))))))))
 
-(defun org-caldav--has-children-p (marker)
-  "Return non-nil if the Org entry at MARKER has children."
+(defun org-caldav--find-entry (uid)
+  "Return a new marker at the Org entry of the event UID, or nil."
+  (let ((marker (car (gethash uid (org-caldav--entries)))))
+    ;; The sync can have deleted the entry, or added another one here.
+    (if (and marker (equal uid (org-entry-get marker "ID")))
+	(copy-marker marker)
+      (org-id-find uid t))))
+
+(defun org-caldav--other-children-p (marker &optional uids)
+  "Return non-nil if the Org entry at MARKER has children.
+Those of the events UIDS do not count."
   (org-with-point-at marker
-    (let ((level (org-current-level)))
-      (and (outline-next-heading)
-	   (> (org-current-level) level)))))
+    (let ((level (org-current-level))
+	  other)
+      (while (and (not other)
+		  (outline-next-heading)
+		  (> (org-current-level) level))
+	(setq other (not (member (org-entry-get nil "ID") uids))))
+      other)))
 
 (defun org-caldav--entries-to-delete ()
-  "Return the events deleted in the calendar whose entry in Org can go too."
-  (seq-filter (lambda (event)
-		(when-let* ((marker (org-id-find (car event) t)))
-		  (prog1 (not (org-caldav--has-children-p marker))
-		    (set-marker marker nil))))
-	      (org-caldav-filter-events 'deleted-in-cal)))
+  "Return the events deleted in the calendar whose entry in Org can go too.
+An entry stays if one of its children stays, or if its file is not
+synced.  One that stayed at an earlier sync can go once its children did."
+  (when (memq org-caldav-delete-org-entries '(ask always))
+    (let* ((events (append (org-caldav-filter-events 'deleted-in-cal)
+			   (when (eq org-caldav-delete-org-entries 'always)
+			     (org-caldav-filter-events 'gone))))
+	   (uids (mapcar #'car events)))
+      (seq-filter (lambda (event)
+		    (when-let* (((gethash (car event) (org-caldav--entries)))
+				(marker (org-caldav--find-entry (car event))))
+		      (prog1 (not (org-caldav--other-children-p marker uids))
+			(set-marker marker nil))))
+		  events))))
 
 (defun org-caldav--event-names (events)
   "Return the titles of the first five of EVENTS as text."
@@ -2295,82 +2392,254 @@ which can only be synced to calendar. Ignoring." uid))
       org-caldav-event-list ", ")
      (when (> (length events) 5) ", ..."))))
 
-(defun org-caldav--deletion-warning (events place)
-  "Return a warning if deleting EVENTS from PLACE is too much, else nil."
+(defun org-caldav--deletion-warning (events place explanation)
+  "Return a warning if deleting EVENTS from PLACE is too much, else nil.
+EXPLANATION says what the sync does about it, and what the user can do."
   (when (and org-caldav-max-deletions
 	     (not org-caldav--allow-deletions)
 	     (> (length events) org-caldav-max-deletions))
-    (format "Refusing to delete %d events from %s: %s.  If they should go, use \
-`M-x org-caldav-sync-allow-deletions'."
-	    (length events) place (org-caldav--event-names events))))
+    (format "Too many deletions from %s: %d, and the limit is %d.
+They are: %s.
+%s"
+	    place (length events) org-caldav-max-deletions
+	    (org-caldav--event-names events) explanation)))
+
+(defun org-caldav--most-gone-p ()
+  "Return non-nil if the calendar lost more than half of its events.
+Its list of events is then probably wrong."
+  (let ((gone 0) (there 0))
+    (dolist (event org-caldav-event-list)
+      (pcase (org-caldav-event-status event)
+	('deleted-in-cal (cl-incf gone))
+	((or 'gone 'ignored 'new-in-cal 'new-in-org))
+	(_ (cl-incf there))))
+    (> gone there)))
 
 (defun org-caldav--check-deletions (resume)
-  "Signal an error if this sync would delete too much on either side.
-Unless RESUME is non-nil, it has not changed any event yet."
-  (when-let* ((warnings
-	       (delq nil
-		     (list
-		      (unless (or (not (org-caldav-sync-do-org->cal))
-				  (eq org-caldav-delete-calendar-entries 'never))
-			(org-caldav--deletion-warning
-			 (org-caldav-filter-events 'deleted-in-org)
-			 "the calendar"))
-		      (unless (or (not (org-caldav-sync-do-cal->org))
-				  (eq org-caldav-delete-org-entries 'never))
-			(org-caldav--deletion-warning
-			 (org-caldav--entries-to-delete) "Org"))))))
-    ;; Resuming would refuse the same events, even once they are back.
-    (unless resume
-      (setq org-caldav-event-list nil))
-    (dolist (warning warnings)
-      (display-warning 'org-caldav warning :warning))
-    (error "%s" (string-join warnings "\n"))))
+  "Signal an error if this sync must not start to change either side.
+This is so if it would delete too much from the calendar, or too much
+from Org because most of the calendar is gone.  Unless RESUME is non-nil,
+it has not changed any event yet."
+  (let ((calendar
+	 (unless (or (not (org-caldav-sync-do-org->cal))
+		     (eq org-caldav-delete-calendar-entries 'never))
+	   (org-caldav--deletion-warning
+	    (org-caldav-filter-events 'deleted-in-org) "the calendar"
+	    "Their entries are gone from Org.  The sync stopped before it changed anything.
+If the events should go, use `M-x org-caldav-sync-allow-deletions'.
+If not, bring their entries back.")))
+	(org (when (org-caldav-sync-do-cal->org)
+	       (org-caldav--deletion-warning
+		(org-caldav--entries-to-delete) "Org"
+		"Their events are gone from the calendar.  The sync stopped before it changed anything.
+If the entries should go, use `M-x org-caldav-sync-allow-deletions'."))))
+    (when-let* (((or calendar (and org (org-caldav--most-gone-p))))
+		(warnings (delq nil (list calendar org))))
+      ;; Resuming would refuse the same events, even once they are back.
+      (unless resume
+	(setq org-caldav-event-list nil))
+      (dolist (warning warnings)
+	(display-warning 'org-caldav warning :warning))
+      (error "%s" (string-join warnings "\n")))))
 
-(defun org-caldav--keep-entries (requested)
-  "Keep the entries of events deleted in the calendar that must stay.
-These are the entries with children, which would otherwise belong to
-the entry before it, and all of them if they are too many.
+(defun org-caldav--set-active (event marker active)
+  "Make the timestamps of EVENT in its entry at MARKER ACTIVE, or inactive.
+These are the lines where the import writes them, between the drawers
+and the text of the entry.  Return non-nil if this changed the entry."
+  (org-with-point-at marker
+    (let* ((synced (equal (org-caldav-event-md5 event) (org-caldav--entry-md5)))
+	   (regexp (if active org-ts-regexp-inactive org-ts-regexp))
+	   (line (format "[ \t]*%s\\(?:--?-?%s\\)?[ \t]*$" regexp regexp))
+	   changed)
+      (org-end-of-meta-data t)
+      (while (and (not (eobp)) (looking-at line))
+	(pcase-dolist (`(,from ,to) (if active '((?\[ ?<) (?\] ?>)) '((?< ?\[) (?> ?\]))))
+	  (subst-char-in-region (point) (line-end-position) from to))
+	(setq changed t)
+	(forward-line))
+      (when changed
+	(goto-char marker)
+	;; A change that the user made in Org still counts as one.
+	(when synced
+	  (org-caldav-event-set-md5 event (org-caldav--entry-md5))))
+      changed)))
 
-REQUESTED are the events that this sync asked the server for.  If the
-server listed one of them but did not have it, the next sync asks for
-it again.  An entry with children whose event is not listed anymore is
-ignored from now on."
-  (let (names)
-    (dolist (cur (org-caldav-filter-events 'deleted-in-cal))
-      (let* ((uid (car cur))
-	     (marker (org-id-find uid t)))
-	(when marker
-	  (when (org-caldav--has-children-p marker)
+(defun org-caldav--check-gone (event)
+  "Ask the server if EVENT, which it did not list, is really gone.
+If it is not, or if the answer is not clear, its entry stays as it is."
+  (when-let* ((problem
+	       (condition-case err
+		   (when-let* ((buffer (org-caldav-get-event (car event))))
+		     (kill-buffer buffer)
+		     "The server has it")
+		 (org-caldav-no-answer (signal (car err) (cdr err)))
+		 (error (error-message-string err)))))
+    (org-caldav-debug-print
+     1 (format "Event UID %s: Not in the list of events, keeping its entry: %s"
+	       (car event) problem))
+    (push (list org-caldav-calendar-id (car event) 'not-listed 'error:cal->org)
+	  org-caldav-sync-result)
+    (org-caldav-event-set-status event 'synced)))
+
+(defun org-caldav--other-calendars ()
+  "Return what the other calendars sync, as a list of (FILES . UIDS).
+UIDS are the events that such a calendar has an entry for in FILES."
+  (let ((current (org-caldav-events-url)))
+    (delq nil
+	  (mapcar
+	   (lambda (calendar)
+	     (org-caldav--call-with-calendar
+	      calendar
+	      (lambda ()
+		(unless (equal current (org-caldav-events-url))
+		  (cons (mapcar #'file-truename (org-caldav--org-files))
+			(org-caldav--call-with-saved-state
+			 (lambda ()
+			   (mapcar #'car
+				   (seq-remove
+				    (lambda (event)
+				      (eq (org-caldav-event-status event) 'gone))
+				    org-caldav-event-list)))))))))
+	   org-caldav-calendars))))
+
+(defun org-caldav--forget-events ()
+  "Forget the events gone from the calendar that have no entry to delete.
+Their entry is gone too, or it was imported and another calendar still has
+its event, for example because someone moved the event there."
+  (when-let* ((events (append (org-caldav-filter-events 'deleted-in-cal)
+			      (org-caldav-filter-events 'gone))))
+    (let ((calendars (org-caldav--other-calendars)))
+      (dolist (event events)
+	(let* ((uid (car event))
+	       (marker (org-caldav--find-entry uid))
+	       (file (when marker
+		       (file-truename (buffer-file-name (marker-buffer marker)))))
+	       (other (when (and calendars marker (org-entry-get marker "ICAL_EVENT"))
+			(seq-some (pcase-lambda (`(,files . ,uids))
+				    (and (member file files) (member uid uids)))
+				  calendars))))
+	  (when marker
+	    (set-marker marker nil))
+	  (when (if marker other (org-caldav--entry-gone-p uid))
 	    (org-caldav-debug-print
-	     1 (format "Event UID %s: Deleted in Cal, but its entry has children. \
-Keeping it." uid))
-	    (unless (member uid org-caldav--kept-entries)
-	      (push uid org-caldav--kept-entries)
-	      (push (concat "  - " (org-entry-get marker "ITEM")) names))
-	    (if (memq cur requested)
-		(org-caldav--import-failed cur '(error "Not on the server"))
-	      (org-caldav-event-set-status cur 'ignored)))
-	  (set-marker marker nil))))
+	     1 (format (if other
+			   "Event UID %s: In another calendar now"
+			 "Event UID %s: Neither in Cal nor in Org")
+		       uid))
+	    (setq org-caldav-event-list (delq event org-caldav-event-list))))))))
+
+(defun org-caldav--keep-entry (event marker)
+  "Keep the entry at MARKER of EVENT, which is gone from the calendar.
+The entry leaves the agenda."
+  (org-caldav-debug-print
+   1 (format "Event UID %s: Deleted in Cal, keeping its entry" (car event)))
+  (let* ((buffer (marker-buffer marker))
+	 (saved (not (buffer-modified-p buffer))))
+    (when (org-caldav--set-active event marker nil)
+      (push (list org-caldav-calendar-id (car event) 'deleted-in-cal 'deactivated)
+	    org-caldav-sync-result)
+      (when (and saved (not (gethash (car event) (org-caldav--entries))))
+	(cl-pushnew buffer org-caldav--changed-buffers))))
+  (org-caldav-event-set-status event 'gone))
+
+(defun org-caldav--keep-entries (events requested)
+  "Keep the entries of EVENTS, which are gone from the calendar.
+If the server listed one of the events REQUESTED but did not have it, the
+next sync asks for it again."
+  (let (names)
+    (dolist (event events)
+      ;; Org does not find an entry with a broken drawer.
+      (when-let* ((marker (org-caldav--find-entry (car event))))
+	(when (and (org-caldav--other-children-p marker)
+		   (not (member (car event) org-caldav--kept-entries)))
+	  (push (car event) org-caldav--kept-entries)
+	  (push (concat "  - " (org-entry-get marker "ITEM")) names))
+	(if (memq event requested)
+	    (org-caldav--import-failed event '(error "Not on the server"))
+	  (org-caldav--keep-entry event marker))
+	(set-marker marker nil)))
     (when names
       (display-warning
        'org-caldav
        (format "These events are gone from the calendar, but their Org entries \
-have children:\n%s\nDelete the entries yourself if you do not need them."
+have children:\n%s\nThe entries stay, but not in the agenda.  \
+Delete them yourself if you do not need them."
 	       (string-join (nreverse names) "\n"))
-       :warning)))
-  ;; `org-caldav--check-deletions' could not know of the requested ones.
-  (let* ((events (org-caldav--entries-to-delete))
-	 (warning (org-caldav--deletion-warning events "Org")))
-    (when warning
-      (display-warning 'org-caldav warning :warning)
-      (dolist (cur events)
-	(org-caldav--import-failed cur '(error "Too many deletions"))))))
+       :warning))))
+
+(defun org-caldav--delete-entry (event)
+  "Delete the entry of EVENT, which is gone from the calendar, if the user agrees.
+Its children were deleted before, if they can go."
+  (let* ((marker (org-caldav--find-entry (car event)))
+	 (heading (org-entry-get marker "ITEM")))
+    (cond
+     ;; The user wanted to keep one of them.
+     ((org-caldav--other-children-p marker)
+      (org-caldav--keep-entry event marker))
+     ((or (eq org-caldav-delete-org-entries 'always)
+	  (y-or-n-p (format "Delete '%s' locally? " heading)))
+      (message "Deleting from org: %s" heading)
+      (org-with-point-at marker
+	(delete-region (org-entry-beginning-position)
+		       (org-entry-end-position)))
+      (setq org-caldav-event-list
+	    (delete event org-caldav-event-list))
+      (org-caldav-debug-print
+       1 (format "Event UID %s: Deleted from Org" (car event)))
+      (push (list org-caldav-calendar-id (car event)
+		  'deleted-in-cal 'removed-from-org)
+	    org-caldav-sync-result))
+     ;; Nothing would bring this event back to the calendar.
+     ((org-entry-get marker "ICAL_EVENT")
+      (org-caldav--keep-entry event marker)))
+    (set-marker marker nil)))
+
+(defun org-caldav--update-gone-events (requested)
+  "Delete the entries of events that are gone from the calendar, or keep them.
+REQUESTED are the events that this sync asked the server for."
+  (org-caldav--forget-events)
+  (let* ((doomed (org-caldav--entries-to-delete))
+	 (warning (org-caldav--deletion-warning
+		   doomed "Org"
+		   "Their events are gone from the calendar.  The sync kept the entries, and did the rest.
+To delete them, use `M-x org-caldav-sync-allow-deletions'.
+To keep them out of the agenda instead, set `org-caldav-delete-org-entries' to `deactivate'."))
+	 (refused (when warning doomed)))
+    ;; The list of events alone is no proof that an event is gone.
+    (setq org-caldav--gone-events
+	  (cl-set-difference (org-caldav-filter-events 'deleted-in-cal)
+			     (append refused requested)))
+    (mapc #'org-caldav--check-gone org-caldav--gone-events)
+    (setq org-caldav--gone-events nil)
+    (if warning
+	(display-warning 'org-caldav warning :warning)
+      (setq doomed (org-caldav--entries-to-delete)))
+    (dolist (event refused)
+      (if (memq event requested)
+	  (org-caldav--import-failed event '(error "Too many deletions"))
+	(push (list org-caldav-calendar-id (car event) 'deleted-in-cal 'kept-in-org)
+	      org-caldav-sync-result)))
+    (org-caldav--keep-entries
+     (cl-set-difference (org-caldav-filter-events 'deleted-in-cal) doomed)
+     requested)
+    (unless warning
+      ;; Children first.
+      (let ((position (lambda (event)
+			(let ((marker (org-caldav--find-entry (car event))))
+			  (prog1 (marker-position marker)
+			    (set-marker marker nil))))))
+	(mapc #'org-caldav--delete-entry
+	      (mapcar #'cdr
+		      (sort (mapcar (lambda (event) (cons (funcall position event) event))
+				    doomed)
+			    (lambda (a b) (> (car a) (car b))))))))))
 
 (defun org-caldav-update-events-in-org ()
   "Update events in Org files."
   (org-caldav-debug-print 1 "=== Updating events in Org")
   (let ((events (append (org-caldav-filter-events 'new-in-cal)
-			(org-caldav-filter-events 'changed-in-cal)))
+			(org-caldav-filter-events 'changed-in-cal)
+			(org-caldav-filter-events 'back-in-cal)))
 	(url-show-status nil)
 	(counter 0))
     (dolist (cur events)
@@ -2383,36 +2652,16 @@ have children:\n%s\nDelete the entries yourself if you do not need them."
 	(org-caldav-no-answer (signal (car err) (cdr err)))
 	(error (org-caldav--import-failed cur err))))
     (unless (eq org-caldav-delete-org-entries 'never)
-      (org-caldav--keep-entries events)))
-  ;; (Maybe) delete entries which were deleted in calendar.
-  (unless (eq org-caldav-delete-org-entries 'never)
-    (dolist (cur (org-caldav-filter-events 'deleted-in-cal))
-      (let* ((marker (org-id-find (car cur) t))
-	     (heading (or (when marker (org-entry-get marker "ITEM"))
-			  (car cur))))
-	(when (or (null marker)
-		  (eq org-caldav-delete-org-entries 'always)
-		  (and (eq org-caldav-delete-org-entries 'ask)
-		       (y-or-n-p (format "Delete '%s' locally? " heading))))
-	  (message "Deleting from org: %s" heading)
-	  (when marker
-	    (org-with-point-at marker
-	      (delete-region (org-entry-beginning-position)
-			     (org-entry-end-position))))
-	(setq org-caldav-event-list
-	      (delete cur org-caldav-event-list))
-	(org-caldav-debug-print 1
-	 (format "Event UID %s: Deleted from Org" (car cur)))
-	(push (list org-caldav-calendar-id (car cur)
-		    'deleted-in-cal 'removed-from-org)
-	      org-caldav-sync-result)))))
+      (org-caldav--update-gone-events events)))
   ;; Save the inbox file once at the end.
   (when org-caldav-save-buffers
-    (let ((inbox-buf (org-find-base-buffer-visiting
-                      (org-caldav-inbox-file org-caldav-inbox))))
-      (when (and inbox-buf (buffer-modified-p inbox-buf))
-        (with-current-buffer inbox-buf
-          (let ((inhibit-message t)) (save-buffer)))))))
+    (dolist (buffer (cons (org-find-base-buffer-visiting
+                           (org-caldav-inbox-file org-caldav-inbox))
+                          org-caldav--changed-buffers))
+      (when (and buffer (buffer-modified-p buffer))
+        (with-current-buffer buffer
+          (let ((inhibit-message t)) (save-buffer)))))
+    (setq org-caldav--changed-buffers nil)))
 
 (defun org-caldav-push-reply-changes ()
   "Scan events for REPLY property changes and push them to CalDAV.
@@ -3886,8 +4135,7 @@ An entry whose text does not begin with a timestamp stays as it is."
   (let* ((marker (car (gethash (car event) (org-caldav--entries))))
 	 (md5 (lambda ()
 		(org-with-point-at marker
-		  (md5 (buffer-substring-no-properties (org-entry-beginning-position)
-						       (org-entry-end-position))))))
+		  (org-caldav--entry-md5))))
 	 (synced (equal (org-caldav-event-md5 event) (funcall md5))))
     (when (org-caldav--replace-timestamps marker timestamps)
       (org-caldav-debug-print
@@ -3907,7 +4155,8 @@ answer for some event, the next sync tries it again."
   (let* ((zone (org-caldav--zone))
 	 (uids (org-caldav--outdated-uids
 		(seq-remove (lambda (event)
-			      (eq (org-caldav-event-status event) 'changed-in-cal))
+			      (memq (org-caldav-event-status event)
+				    '(changed-in-cal back-in-cal)))
 			    org-caldav-event-list)))
 	 ;; An entry can stay after its event is gone.
 	 (etags (when uids (org-caldav-get-event-etag-list)))

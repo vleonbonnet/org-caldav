@@ -437,8 +437,12 @@ CALLBACK once all of them were answered."
              (seq-remove (lambda (url) (gethash url responses))
                          (delete-dups urls)))
      (lambda (request response)
-       (org-caldav-background--check-status (car response) (nth 1 request) 404)
-       (puthash (nth 1 request) (cdr response) responses))
+       (let ((url (nth 1 request)))
+         ;; The sync decides about an event that the server did not list.
+         (when (assoc (org-caldav-background--url-uid url)
+                      (org-caldav-background--etags run))
+           (org-caldav-background--check-status (car response) url 404 410))
+         (puthash url (cdr response) responses)))
      callback)))
 
 (defun org-caldav-background--saved-events ()
@@ -1000,7 +1004,7 @@ Write nothing outside of DIRECTORY."
         org-caldav-select-tags org-caldav-exclude-tags
         org-caldav-skip-conditions org-caldav-sync-todo
         org-caldav-todo-deadline-schedule-warning-days
-        (org-caldav--zone)
+        (org-caldav--zone) org-caldav-delete-org-entries
         ;; Entries leave the export as they age.
         (and org-caldav-days-in-past (format-time-string "%F"))
         (mapcar (lambda (file)
@@ -1151,6 +1155,8 @@ files and the sync state are as before."
          (org-caldav-sync-result nil)
          (org-caldav-empty-calendar (null (org-caldav-background--etags run)))
          (org-caldav--entries nil)
+         (org-caldav--gone-events nil)
+         (org-caldav--changed-buffers nil)
          (org-caldav-ics-buffer nil)
          (response-buffers nil)
          (org-caldav--prepared
@@ -1186,7 +1192,7 @@ files and the sync state are as before."
                ;; The files come first.  A state that knows an event which
                ;; is not in Org would delete it from the calendar.
                (when save-buffers
-                 (dolist (buffer buffers)
+                 (dolist (buffer (append buffers org-caldav--changed-buffers))
                    (with-current-buffer buffer
                      (when (buffer-modified-p)
                        (let ((inhibit-message t))
@@ -1261,12 +1267,12 @@ arguments URL, METHOD, DATA and HEADERS are those of
     (dolist (event org-caldav-event-list)
       (when (and (memq (org-caldav-event-status event)
                        '(new-in-org changed-in-org deleted-in-org
-                                    new-in-cal changed-in-cal))
+                                    new-in-cal changed-in-cal back-in-cal))
                  (assoc (car event) (org-caldav-background--etags run)))
-        (let ((url (org-caldav--event-url (car event))))
-          (unless (gethash url responses)
-            (push url urls)))))
-    urls))
+        (push (org-caldav--event-url (car event)) urls)))
+    (dolist (event org-caldav--gone-events)
+      (push (org-caldav--event-url (car event)) urls))
+    (seq-remove (lambda (url) (gethash url responses)) urls)))
 
 (defun org-caldav-background--save-attempt (run)
   "Save the sync state after the changes of RUN were made in Org."
@@ -1281,10 +1287,12 @@ arguments URL, METHOD, DATA and HEADERS are those of
         (org-caldav-background--outdated run) nil
         (org-caldav-background--results run)
         (append org-caldav-sync-result (org-caldav-background--results run)))
-  ;; The export still has the entries that this sync deleted from Org.
+  ;; The export still has the entries that this sync deleted from Org, but
+  ;; it never had those that were imported.
   (when (cl-some (lambda (result)
-                   (and (eq (nth 3 result) 'removed-from-org)
-                        (gethash (nth 1 result) (org-caldav--entries))))
+                   (when-let* (((eq (nth 3 result) 'removed-from-org))
+                               (entry (gethash (nth 1 result) (org-caldav--entries))))
+                     (not (nth 1 entry))))
                  org-caldav-sync-result)
     (setf (org-caldav-background--exported run) nil))
   (org-caldav-background--save-state run))
@@ -1396,11 +1404,14 @@ CTAG and ETAGS describe the calendar after the changes."
               (not (org-caldav-background--outdated run))
               (cl-notany (lambda (result)
                            (and (equal (car result) org-caldav-calendar-id)
-                                (string-prefix-p "error" (symbol-name (nth 3 result)))))
+                                (or (eq (nth 3 result) 'kept-in-org)
+                                    (string-prefix-p "error" (symbol-name (nth 3 result))))))
                          (org-caldav-background--results run))
               (cl-every (lambda (event)
                           (memq (org-caldav-event-status event)
-                                '(nil synced ignored)))
+                                (if (eq org-caldav-delete-org-entries 'never)
+                                    '(nil synced ignored gone deleted-in-cal)
+                                  '(nil synced ignored gone))))
                         (org-caldav-background--events run)))))
     (setf (alist-get url org-caldav-background--snapshots nil nil #'equal)
           (list :ctag (org-caldav-background--ctag run)

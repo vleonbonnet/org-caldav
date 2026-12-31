@@ -25,12 +25,16 @@ These options delete without asking, within limits:
 
 ** A limit for each sync
 
-~org-caldav-max-deletions~ is the number of events that a sync may delete from the calendar, and the number of entries that it may delete from Org.  A sync that finds more on either side stops before it changes anything.  Its warning names the first five events.  The saved state stays as it was, so the next sync compares everything again and works once the events are back.  Only replies to invitations can already be sent, by a sync in the foreground.
+~org-caldav-max-deletions~ is the number of events that a sync may delete from the calendar, and the number of entries that it may delete from Org.  A warning names the first five that are too many.
+
+- Too many events to delete from the calendar :: The sync stops before it changes anything.  The saved state stays as it was, so the next sync compares everything again and works once the entries are back.  Only replies to invitations can already be sent, by a sync in the foreground.
+- Too many entries to delete from Org :: The entries stay as they are, and the sync does the rest: it imports new and changed events, and exports changes.  If the calendar lost more than half of its events, its list is probably wrong, and the sync stops as above.
 
 If the deletions are right, use =M-x org-caldav-sync-allow-deletions=.  It lifts the limit on both sides for one sync, in the background or in the foreground.  A sync in progress ends first, because it would still have the limit.
 
 - The limit counts the events of one calendar.  An entry of ~org-caldav-calendars~ can have its own, with the key =:caldav-max-deletions=.
-- It also holds when ~org-caldav-delete-calendar-entries~ or ~org-caldav-delete-org-entries~ is =ask=.  With =never=, nothing is deleted and nothing is counted.
+- It also holds when ~org-caldav-delete-calendar-entries~ or ~org-caldav-delete-org-entries~ is =ask=.  With =never= or =deactivate=, nothing is deleted and nothing is counted.
+- An entry that stays because of its children does not count.
 - ~org-caldav-delete-everything~ has no limit.  It asks before it empties the calendar.
 
 A server can also list an event and then answer that it does not have it.  The sync learns this only while it imports events.  If this would delete too many entries, the entries stay, the sync goes on with a warning, and the next sync asks for these events again.
@@ -43,9 +47,21 @@ With ~org-caldav-verify-org-deletions~, the sync first searches the text of the 
 
 =M-x org-caldav-audit-saved-state= does the same search for the events that the saved state marks as deleted in Org, and corrects the marks.  It does not contact the server.  A sync ignores these marks and finds deletions anew, so the command is only useful to inspect the state.
 
-** Entries with children
+** Events that are gone from the calendar
 
-When an event is gone from the calendar, its entry in Org stays if it has children, such as notes of a meeting.  Upstream deletes the entry alone, and its children then belong to the entry before it.  A warning names each such entry once in a session.  Delete the entry yourself if you do not need it.
+~org-caldav-delete-org-entries~ decides about the entry of such an event, also about an imported one.  With its value =deactivate=, no entry is deleted.  Its timestamps become inactive instead, so it leaves the agenda and stays as a record.
+
+The list of events alone does not prove that an event is gone, because a server can cut its list short.  The sync therefore asks for each missing event, once.  If the server has it, or gives no clear answer, the entry stays as it is and the result of the sync has an error for it.
+
+These entries also stay when others are deleted:
+
+- An entry with children, such as notes of a meeting.  Upstream deletes the entry alone, and its children then belong to the entry before it.  A warning names the entry once.  Children whose events are gone too do not count, so a series can go with the series that was split off from it.  With =always=, the entry goes as well once all its children are gone.
+- An entry in a file that is not synced, for example because you refiled it.
+- An imported entry for which you answered no.
+
+Their timestamps become inactive as well.  This concerns only the lines between the drawers of the entry and its text, where the import writes the timestamps.  It happens once, so you can make them active again.  If the event comes back, the import updates the same entry and makes its timestamps active.
+
+An event can be missing in one calendar because someone moved it to another one of ~org-caldav-calendars~.  If both use the same files, the entry of an imported event then belongs to the other calendar.  If the calendar that lost the event is synced first, the entry is deleted and imported again, without what you wrote in it.
 
 ** Events that changed without an entry
 
@@ -60,8 +76,6 @@ An event can change in the calendar after its entry was deleted from Org.  With 
 An imported event gets the properties =ORGANIZER=, =REQ_PARTICIPANTS=, =OPT_PARTICIPANTS=, =RRULE=, =PARTICIPATION_TYPE= and =REPLY=, and the property =ICAL_EVENT=.  An entry with =ICAL_EVENT= is never exported, so a change to it in Org does not reach the calendar.
 
 =REPLY= is the exception.  Set it to =Accepted=, =Declined= or =Tentative=, and the next sync sends the answer to the server.  ~org-caldav-my-email~ says which attendee you are.  By default it is the address in ~org-caldav-calendar-id~.
-
-An event with =ICAL_EVENT= that is deleted in the calendar keeps its entry in Org.
 
 * Recurring events
 

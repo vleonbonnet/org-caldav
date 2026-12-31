@@ -372,17 +372,31 @@ is given, and returns the methods of the requests."
                       (org-caldav-test-text inbox)))))))
 
 (ert-deftest org-caldav-zone-event-gone ()
-  "An entry whose event left the calendar keeps its hours."
+  "An entry that stays after its event left the calendar keeps its hours."
   (org-caldav-zone-test-both
    (lambda (place)
      (org-caldav-zone-test-after-sync place
        (org-caldav-deletions-test-remove "winter@x")
+       (setq org-caldav-delete-org-entries 'never)
        (dolist (zone '(los-angeles utc))
          (should-not (member "GET" (sync-in zone)))
          (should-not (cdr (org-caldav-zone-test-zone)))
          (should (equal (org-caldav-zone-test-moved london 'london zone
                                                     "day@x" "series@x" "summer@x")
-                        (org-caldav-test-text inbox))))))))
+                        (org-caldav-test-text inbox))))
+       ;; One sync deletes it, and corrects the others.
+       (setq org-caldav-delete-org-entries 'always
+             org-caldav-max-deletions 1)
+       (sync-in 'los-angeles)
+       (should (equal (org-caldav-sync-summary)
+                      "org-caldav sync: 2 with new timestamps, 1 deleted."))
+       (should (equal (with-temp-buffer
+                        (org-mode)
+                        (insert (org-caldav-zone-test-moved london 'london 'los-angeles))
+                        (goto-char (org-find-property "ID" "winter@x"))
+                        (delete-region (org-entry-beginning-position) (org-entry-end-position))
+                        (buffer-string))
+                      (org-caldav-test-text inbox)))))))
 
 ;;; Interruptions
 

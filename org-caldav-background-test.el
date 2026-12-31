@@ -17,6 +17,10 @@
   "Number that grows with every change of the calendar.")
 (defvar org-caldav-test-requests nil
   "The requests that arrived, as (METHOD . UID), the last one first.")
+(defvar org-caldav-test-other-events nil
+  "Like `org-caldav-test-events', for a second calendar with the ID other.")
+(defvar org-caldav-test-unlisted nil
+  "UIDs that the server leaves out of the list of events.")
 (defvar org-caldav-test-hook nil
   "Function called with METHOD and UID before a request is answered.
 It returns nil, a status to answer with, or `silent' not to answer.")
@@ -49,9 +53,10 @@ It returns nil, a status to answer with, or `silent' not to answer.")
       ("PROPFIND"
        (let (responses)
          (maphash (lambda (uid event)
-                    (push (format "<D:response><D:href>/cal/%s.ics</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:getetag>%s</D:getetag></D:prop></D:propstat></D:response>"
-                                  (url-hexify-string uid) (car event))
-                          responses))
+                    (unless (member uid org-caldav-test-unlisted)
+                      (push (format "<D:response><D:href>/cal/%s.ics</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:getetag>%s</D:getetag></D:prop></D:propstat></D:response>"
+                                    (url-hexify-string uid) (car event))
+                            responses)))
                   org-caldav-test-events)
          (funcall respond 207
                   (concat "<?xml version='1.0'?><D:multistatus xmlns:D='DAV:'><D:response><D:href>/cal/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:getetag>\"0\"</D:getetag></D:prop></D:propstat></D:response>"
@@ -93,9 +98,12 @@ It returns nil, a status to answer with, or `silent' not to answer.")
                 (body (substring request (+ end 4)))
                 ((or (not (string-match "^Content-Length: \\([0-9]+\\)" headers))
                      (>= (length body) (string-to-number (match-string 1 headers)))))
-                ((string-match "\\`\\([A-Z]+\\) [^ ]*/cal/\\([^ ]*?\\)\\(?:\\.ics\\)? " headers))
+                ((string-match "\\`\\([A-Z]+\\) [^ ]*/\\(cal\\|other\\)/\\([^ ]*?\\)\\(?:\\.ics\\)? " headers))
                 (method (match-string 1 headers)))
-      (let ((uid (url-unhex-string (match-string 2 headers))))
+      (let ((uid (url-unhex-string (match-string 3 headers)))
+            (org-caldav-test-events (if (equal (match-string 2 headers) "other")
+                                        org-caldav-test-other-events
+                                      org-caldav-test-events)))
         (push (cons method uid) org-caldav-test-requests)
         (let ((special (and org-caldav-test-hook
                             (funcall org-caldav-test-hook method uid))))
@@ -113,6 +121,8 @@ In BODY, `inbox' is the buffer of the inbox, and `state' returns the
 sync state on disk."
   (declare (indent 1) (debug t))
   `(let* ((org-caldav-test-events (make-hash-table :test #'equal))
+          (org-caldav-test-other-events (make-hash-table :test #'equal))
+          (org-caldav-test-unlisted nil)
           (org-caldav-test-ctag 1)
           (org-caldav-test-requests nil)
           (org-caldav-test-hook nil)
