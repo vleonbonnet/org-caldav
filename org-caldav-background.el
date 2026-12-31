@@ -11,7 +11,9 @@
 ;;    of its events.  If neither the tag nor the Org files changed since
 ;;    the last complete sync, the sync is done.
 ;; 2. curl gets the list of events, and the events that changed, while a
-;;    second Emacs exports a copy of the Org files.
+;;    second Emacs exports a copy of the Org files.  After a change of the
+;;    time zone, curl gets the other events too, and a second Emacs
+;;    computes their timestamps.
 ;; 3. Emacs runs `org-caldav--sync-events' on this data, which changes
 ;;    the Org files.  This is the only step that stops Emacs.  If the
 ;;    user types meanwhile, it undoes its changes and tries again once
@@ -25,8 +27,6 @@
 ;;; Code:
 
 (require 'org-caldav)
-(require 'dom)
-(require 'xml)
 (require 'org-agenda)
 
 (defcustom org-caldav-curl-program "curl"
@@ -48,8 +48,8 @@
 (defconst org-caldav-background--max-age 300
   "Seconds after which a sync asks the server again before it applies changes.")
 
-(defconst org-caldav-background--export-timeout 120
-  "Seconds after which the export in a second Emacs is ended.")
+(defconst org-caldav-background--emacs-timeout 120
+  "Seconds after which a second Emacs is ended.")
 
 (define-error 'org-caldav-background-prompt
               "An entry needs a decision, use M-x org-caldav-sync")
@@ -69,7 +69,7 @@
   (results nil :documentation "Value for `org-caldav-sync-result'.")
   (processes nil :documentation "Processes that did not end yet.")
   (timers nil :documentation "Timers that may still call back.")
-  (directory nil :documentation "Directory of the export, or nil.")
+  (directories nil :documentation "Directories of the second Emacsen that did not end yet.")
   ;; Below, about the current calendar.
   (restarts 0 :documentation "Number of times this calendar was started over.")
   (authenticated nil :documentation "Non-nil once the user was asked to log in.")
@@ -78,8 +78,10 @@
   (ctag nil :documentation "Tag of the calendar, or nil if it has none.")
   (etags nil :documentation "Alist from UID to etag, for each event of the calendar.")
   (responses nil :documentation "Hash table from URL to response, for the events.")
+  (timestamps nil :documentation "Value of `org-caldav--get-timestamps'.")
   (ready nil :documentation "Time at which all the server's data was there, or nil.")
   (events nil :documentation "Event list, supposing that all writes succeed.")
+  (zone nil :documentation "Value of `org-caldav-previous-zone' for the sync state.")
   (writes nil :documentation "List of (METHOD URL DATA HEADERS UID) left to send.")
   (unconfirmed nil :documentation "UIDs with a write that the server did not confirm.")
   (confirmed nil :documentation "UIDs whose writes the server confirmed.")
@@ -190,7 +192,8 @@ If IDLE is non-nil, wait until Emacs is idle for that long."
       (kill-buffer (process-buffer process))))
   (setf (org-caldav-background--timers run) nil
         (org-caldav-background--processes run) nil)
-  (org-caldav-background--delete-directory run)
+  (mapc (lambda (directory) (org-caldav-background--delete-directory run directory))
+        (org-caldav-background--directories run))
   (setq org-caldav-sync-result (org-caldav-background--results run)))
 
 (defun org-caldav-background--fail (run err)
@@ -300,7 +303,7 @@ again, up to `org-caldav-retry-attempts' times.  TRY counts them."
        (let ((response (org-caldav-background--parse-response output)))
          (org-caldav-debug-print 3 (format "Response: %s" (cdr response)))
          (cond
-          ((and (or (>= (car response) 500) (memq (car response) '(408 425 429)))
+          ((and (org-caldav--temporary-status-p (car response))
                 (< try org-caldav-retry-attempts))
            (org-caldav-debug-print
             1 (format "(Try %d) %s %s: status %d" try method url (car response)))
@@ -393,52 +396,29 @@ The list is as in `org-caldav-background--etags'."
 
 (defun org-caldav-background--parse-etags (response)
   "Return an alist from UID to etag, from a RESPONSE with their list."
-  (with-temp-buffer
-    (insert response)
-    (goto-char (point-min))
-    (re-search-forward "\r?\n\r?\n")
-    (let* ((libxml (and (fboundp 'libxml-available-p) (libxml-available-p)))
-           ;; libxml leaves the namespace out of the names.
-           (tag (lambda (name) (if libxml name (intern (format "DAV:%s" name)))))
-           (text (lambda (event name)
-                   (let ((node (car (dom-by-tag event (funcall tag name)))))
-                     (string-trim
-                      (apply #'concat (seq-filter #'stringp (dom-children node)))))))
-           (tree (if libxml
-                     (libxml-parse-xml-region (point) (point-max))
-                   (car (xml-parse-region (point) (point-max) nil nil 'symbol-qnames)))))
-      (unless (eq (dom-tag tree) (funcall tag 'multistatus))
-        (error "The CalDAV server did not answer with a list of events"))
-      (org-caldav-get-icsfiles-etags-from-properties
-       (delq nil
-             (mapcar
-              (lambda (event)
-                (let ((etag (funcall text event 'getetag)))
-                  (unless (string-empty-p etag)
-                    (list (funcall text event 'href) 'DAV:getetag etag))))
-              (dom-by-tag tree (funcall tag 'response))))))))
+  (org-caldav-get-icsfiles-etags-from-properties
+   (delq nil
+         (mapcar (lambda (resource)
+                   (let-alist resource
+                     (unless (string-empty-p .getetag)
+                       (list .href 'DAV:getetag .getetag))))
+                 (org-caldav--parse-multistatus response)))))
 
-(defun org-caldav-background--event-url (uid)
-  "Return the URL that `org-caldav-get-event' uses for UID."
-  (concat (org-caldav-events-url) (url-hexify-string uid)
-          org-caldav-uuid-extension))
-
-(defun org-caldav-background--get-events (run urls callback)
-  "Get the responses for URLS that RUN does not have, then call CALLBACK."
-  (let* ((responses (org-caldav-background--responses run))
-         (missing (seq-remove (lambda (url) (gethash url responses))
-                              (delete-dups urls)))
-         (left (length missing))
-         next)
+(defun org-caldav-background--request-all (run requests each callback)
+  "Send REQUESTS for RUN, `org-caldav-background--max-requests' at a time.
+Call EACH with a request and its response, as (STATUS . RESPONSE).  Call
+CALLBACK once all of them were answered."
+  (let ((left (length requests))
+        next)
     (setq next
           (lambda ()
-            (when-let* ((url (pop missing)))
-              (org-caldav-debug-print 1 (format "Getting %s" url))
+            (when-let* ((request (pop requests)))
+              (org-caldav-debug-print
+               1 (format "Getting %s (%s)" (nth 1 request) (car request)))
               (org-caldav-background--request
-               run (list "GET" url nil nil)
+               run request
                (lambda (response)
-                 (org-caldav-background--check-status (car response) url 404)
-                 (puthash url (cdr response) responses)
+                 (funcall each request response)
                  (setq left (1- left))
                  (if (zerop left)
                      (funcall callback)
@@ -448,27 +428,68 @@ The list is as in `org-caldav-background--etags'."
       (dotimes (_ org-caldav-background--max-requests)
         (funcall next)))))
 
+(defun org-caldav-background--get-events (run urls callback)
+  "Get the responses for URLS that RUN does not have, then call CALLBACK."
+  (let ((responses (org-caldav-background--responses run)))
+    (org-caldav-background--request-all
+     run
+     (mapcar (lambda (url) (list "GET" url nil nil))
+             (seq-remove (lambda (url) (gethash url responses))
+                         (delete-dups urls)))
+     (lambda (request response)
+       (org-caldav-background--check-status (car response) (nth 1 request) 404)
+       (puthash (nth 1 request) (cdr response) responses))
+     callback)))
+
 (defun org-caldav-background--saved-events ()
   "Return the event list of the sync state on disk."
-  (let ((org-caldav-event-list nil)
-        (org-caldav-previous-files nil))
-    (org-caldav-load-sync-state)
-    org-caldav-event-list))
+  (org-caldav--call-with-saved-state (lambda () org-caldav-event-list)))
 
-(defun org-caldav-background--changed-urls (etags)
-  "Return the URLs of the events in ETAGS that changed since the last sync."
+(defun org-caldav-background--wanted-events (etags)
+  "Return what a sync needs of the events in ETAGS, as (URLS . UIDS).
+URLS are those of the events that changed since the last sync.  UIDS are
+the other events whose timestamps in Org the sync has to check."
   (when (org-caldav-sync-do-cal->org)
-    (let ((known (make-hash-table :test #'equal))
-          urls)
-      (dolist (event (org-caldav-background--saved-events))
-        (puthash (car event) event known))
-      (dolist (cur etags)
-        (let ((event (gethash (car cur) known)))
-          (unless (and event
-                       (or (eq (org-caldav-event-status event) 'ignored)
-                           (equal (org-caldav-event-etag event) (cdr cur))))
-            (push (org-caldav-background--event-url (car cur)) urls))))
-      urls)))
+    (org-caldav--call-with-saved-state
+     (lambda ()
+       (let ((known (make-hash-table :test #'equal))
+             (org-caldav--entries nil)
+             urls same)
+         (dolist (event org-caldav-event-list)
+           (puthash (car event) event known))
+         (dolist (cur etags)
+           (let ((event (gethash (car cur) known)))
+             (cond
+              ((null event)
+               (push (org-caldav--event-url (car cur)) urls))
+              ((eq (org-caldav-event-status event) 'ignored))
+              ((equal (org-caldav-event-etag event) (cdr cur))
+               (push event same))
+              (t (push (org-caldav--event-url (car cur)) urls)))))
+         (cons urls (org-caldav--outdated-uids same)))))))
+
+(defun org-caldav-background--get-timestamps (run uids callback)
+  "Get for RUN the timestamps of the events UIDS, then call CALLBACK."
+  (let* ((timestamps (make-hash-table :test #'equal))
+         (get (lambda (asked callback)
+                (let (responses)
+                  (org-caldav-background--request-all
+                   run
+                   (mapcar (lambda (asked)
+                             (pcase-let ((`(,url ,method . ,rest)
+                                          (org-caldav--timestamps-request asked)))
+                               `(,method ,url ,@rest ,asked)))
+                           asked)
+                   (lambda (request response)
+                     (push (cons (nth 4 request) (cdr response)) responses))
+                   (lambda ()
+                     (org-caldav-background--compute-timestamps
+                      run responses callback)))))))
+    (setf (org-caldav-background--timestamps run) timestamps)
+    (funcall get (seq-partition uids org-caldav--multiget-size)
+             (lambda ()
+               ;; Not every server can answer for several events.
+               (funcall get (org-caldav--missing-timestamps uids timestamps) callback)))))
 
 (defun org-caldav-background--read-calendar (run ctag etags)
   "Get for RUN the events that changed in the calendar.
@@ -479,9 +500,13 @@ list of its events if CTAG shows that it is still valid."
   (let ((get-events
          (lambda (etags)
            (setf (org-caldav-background--etags run) etags)
-           (org-caldav-background--get-events
-            run (org-caldav-background--changed-urls etags)
-            (lambda () (org-caldav-background--check-calendar run))))))
+           (pcase-let ((`(,urls . ,uids) (org-caldav-background--wanted-events etags)))
+             (org-caldav-background--get-events
+              run urls
+              (lambda ()
+                (org-caldav-background--get-timestamps
+                 run uids
+                 (lambda () (org-caldav-background--check-calendar run)))))))))
     (if etags
         (funcall get-events etags)
       (org-caldav-background--get-etags run get-events))))
@@ -564,7 +589,20 @@ The function is t if it is not from Org, so only this Emacs has it."
                         t))))
             org-link-parameters)))
 
-(defun org-caldav-background--write-job (directory)
+(defun org-caldav-background--write-job (directory variables)
+  "Write to DIRECTORY what a second Emacs loads first.
+VARIABLES is an alist from variables to their values there."
+  (with-temp-file (expand-file-name "job.el" directory)
+    (let ((print-length nil)
+          (print-level nil)
+          (print-circle t))
+      (setq buffer-file-coding-system 'utf-8-emacs-unix)
+      (insert ";;; -*- lexical-binding: t; coding: utf-8-emacs-unix -*-\n")
+      (pcase-dolist (`(,symbol . ,value) variables)
+        (prin1 `(set-default ',symbol ',value) (current-buffer))
+        (insert "\n")))))
+
+(defun org-caldav-background--write-export-job (directory)
   "Write to DIRECTORY what a second Emacs needs for the export.
 Signal an error if it cannot do the export."
   (let* ((hooks `((org-export-before-processing-functions
@@ -591,67 +629,132 @@ Signal an error if it cannot do the export."
           (org-with-wide-buffer
            (write-region nil nil copy nil 'silent)))
         (push (list (expand-file-name file) copy) files)))
-    (with-temp-file (expand-file-name "job.el" directory)
-      (let ((coding-system-for-write 'utf-8-emacs-unix)
-            (print-length nil)
-            (print-level nil)
-            (print-circle t))
-        (setq buffer-file-coding-system 'utf-8-emacs-unix)
-        (insert ";;; -*- lexical-binding: t; coding: utf-8-emacs-unix -*-\n")
-        ;; Set before Org loads, as in an init file.
-        (pcase-dolist (`(,symbol . ,value)
-                       `(,@(org-caldav-background--options)
-                         ,@hooks
-                         ;; A library may need others, from any directory.
-                         (load-path
-                          . ,(delete-dups
-                              (append
-                               (mapcar #'file-name-directory
-                                       `(,(symbol-file 'org-version 'defun)
-                                         ,(symbol-file 'org-caldav--export 'defun)
-                                         ,@libraries))
-                               (remq nil load-path))))
-                         (user-full-name . ,user-full-name)
-                         (org-caldav-background--job
-                          . (:files ,(nreverse files) :links ,links
-                                    :libraries ,libraries))))
-          (prin1 `(set-default ',symbol ',value) (current-buffer))
-          (insert "\n"))))))
+    (org-caldav-background--write-job
+     directory
+     ;; Set before Org loads, as in an init file.
+     `(,@(org-caldav-background--options)
+       ,@hooks
+       ;; A library may need others, from any directory.
+       (load-path
+        . ,(delete-dups
+            (append (org-caldav-background--load-path)
+                    (mapcar #'file-name-directory libraries)
+                    (remq nil load-path))))
+       (user-full-name . ,user-full-name)
+       (org-caldav-background--job
+        . (:files ,(nreverse files) :links ,links :libraries ,libraries))))))
+
+(defun org-caldav-background--load-path ()
+  "Return the directories of Org and org-caldav."
+  (mapcar (lambda (function) (file-name-directory (symbol-file function 'defun)))
+          '(org-version org-caldav--export)))
+
+(defun org-caldav-background--make-directory (run)
+  "Return a new directory for a second Emacs of RUN."
+  (let ((directory (file-name-as-directory (make-temp-file "org-caldav-" t))))
+    (push directory (org-caldav-background--directories run))
+    directory))
+
+(defun org-caldav-background--start-emacs (run directory function filter callback)
+  "Start a second Emacs for RUN that loads job.el in DIRECTORY and calls FUNCTION.
+FUNCTION gets the name of a file for its result as the argument of the
+command line.  FILTER is the process filter, or nil.  Then delete DIRECTORY,
+and call CALLBACK with the result, or nil, and with the output."
+  (let* ((default-directory directory)
+         (process-environment (cons "EMACSLOADPATH" process-environment))
+         (file (expand-file-name "result.el" directory))
+         timer)
+    (org-caldav-background--process
+     run
+     `(,(expand-file-name invocation-name invocation-directory)
+       "-Q" "--batch"
+       "-l" ,(expand-file-name "job.el" directory)
+       "-l" "org-caldav-background"
+       "-f" ,(symbol-name function) ,file)
+     (generate-new-buffer " *org-caldav-emacs*")
+     (or filter "")
+     (lambda (status output)
+       (cancel-timer timer)
+       (setf (org-caldav-background--timers run)
+             (delq timer (org-caldav-background--timers run)))
+       (let ((result
+              (when (and (eq status 0) (file-exists-p file))
+                (with-temp-buffer
+                  (let ((coding-system-for-read 'utf-8-emacs-unix))
+                    (insert-file-contents file))
+                  (read (current-buffer))))))
+         (org-caldav-background--delete-directory run directory)
+         (funcall callback result (string-trim output)))))
+    (setq timer
+          (org-caldav-background--later
+           run org-caldav-background--emacs-timeout nil
+           (lambda ()
+             (error "The second Emacs did not end after %d seconds"
+                    org-caldav-background--emacs-timeout))))))
 
 (defun org-caldav-background--start-export (run)
   "Export the Org files of RUN in a second Emacs."
   (org-caldav-debug-print 1 "Exporting the Org files in a second Emacs.")
   (setf (org-caldav-background--exported run) nil)
-  (condition-case err
-      (let* ((directory (file-name-as-directory (make-temp-file "org-caldav-" t)))
-             (default-directory directory)
-             (process-environment (cons "EMACSLOADPATH" process-environment))
-             timer)
-        (setf (org-caldav-background--directory run) directory)
-        (org-caldav-background--write-job directory)
-        (org-caldav-background--process
-         run
-         `(,(expand-file-name invocation-name invocation-directory)
-           "-Q" "--batch"
-           "-l" ,(expand-file-name "job.el" directory)
-           "-l" "org-caldav-background"
-           "-f" "org-caldav-background-export-batch"
-           ,(expand-file-name "result.el" directory))
-         (generate-new-buffer " *org-caldav-export*")
-         (org-caldav-background--answer-filter run)
-         (lambda (status output)
-           (cancel-timer timer)
-           (setf (org-caldav-background--timers run)
-                 (delq timer (org-caldav-background--timers run)))
-           (org-caldav-background--export-done run status output)))
-        (setq timer
-              (org-caldav-background--later
-               run org-caldav-background--export-timeout nil
-               (lambda ()
-                 (error "The export did not end after %d seconds"
-                        org-caldav-background--export-timeout)))))
-    (org-caldav-background-foreign
-     (org-caldav-background--export-here run (error-message-string err)))))
+  (let ((directory (org-caldav-background--make-directory run)))
+    (condition-case err
+        (progn
+          (org-caldav-background--write-export-job directory)
+          (org-caldav-background--start-emacs
+           run directory 'org-caldav-background-export-batch
+           (org-caldav-background--answer-filter run)
+           (lambda (result output)
+             (org-caldav-background--export-done run result output))))
+      (org-caldav-background-foreign
+       (org-caldav-background--delete-directory run directory)
+       (org-caldav-background--export-here run (error-message-string err))))))
+
+(defun org-caldav-background--compute-timestamps (run responses callback)
+  "Add to the timestamps of RUN those of the events in RESPONSES.
+RESPONSES is a list of arguments for `org-caldav--response-timestamps', as
+\(ASKED . RESPONSE).  Then call CALLBACK.
+
+A second Emacs does this, as it takes several milliseconds for an event."
+  (if (null responses)
+      (funcall callback)
+    (let* ((zone (org-caldav--zone))
+           (directory (org-caldav-background--make-directory run))
+           (number 0)
+           (files (mapcar
+                   (pcase-lambda (`(,asked . ,response))
+                     (let ((file (expand-file-name (format "%d.txt" (cl-incf number))
+                                                   directory))
+                           (coding-system-for-write 'binary))
+                       (write-region response nil file nil 'silent)
+                       (cons asked file)))
+                   responses)))
+      (org-caldav-background--write-job
+       directory
+       `(,@(org-caldav-background--options)
+         (load-path . ,(delete-dups (append (org-caldav-background--load-path)
+                                            (remq nil load-path))))
+         ;; For the names of the days.
+         (system-time-locale . ,system-time-locale)
+         (org-caldav-background--job . (:responses ,files))))
+      (org-caldav-background--start-emacs
+       run directory 'org-caldav-background-timestamps-batch nil
+       (lambda (result output)
+         (pcase-dolist (`(,uid . ,value)
+                        (if (equal zone (plist-get result :zone))
+                            (plist-get result :timestamps)
+                          (org-caldav-debug-print
+                           1 (format "Computing in this Emacs, the second one cannot: %s"
+                                     (or (plist-get result :message) output)))
+                          (org-caldav-background--timestamps-of responses)))
+           (puthash uid value (org-caldav-background--timestamps run)))
+         (funcall callback))))))
+
+(defun org-caldav-background--timestamps-of (responses)
+  "Return an alist from UID to timestamps, for the events in RESPONSES.
+RESPONSES is as for `org-caldav-background--compute-timestamps'."
+  (mapcan (pcase-lambda (`(,asked . ,response))
+            (org-caldav--response-timestamps asked response))
+          responses))
 
 (defconst org-caldav-background--question "org-caldav-question: "
   "Start of a line with a question of the second Emacs.")
@@ -707,36 +810,27 @@ nil if Org has to export the link itself."
             (cons t (and text (substring-no-properties text)))))
       (error (cons nil (error-message-string err))))))
 
-(defun org-caldav-background--export-done (run status output)
-  "Read the result of the export for RUN.
-STATUS and OUTPUT are those of the second Emacs."
-  (let ((file (expand-file-name "result.el" (org-caldav-background--directory run)))
-        result)
-    (when (and (eq status 0) (file-exists-p file))
-      (with-temp-buffer
-        (let ((coding-system-for-read 'utf-8-emacs-unix))
-          (insert-file-contents file))
-        (setq result (read (current-buffer)))))
-    (org-caldav-background--delete-directory run)
-    (cond
-     ((plist-get result :ics)
-      (setf (org-caldav-background--exported run) result)
-      (org-caldav-background--maybe-apply run))
-     ((not (eq (plist-get result :error) 'org-caldav-background-prompt))
-      (org-caldav-background--export-here
-       run (or (plist-get result :message) (string-trim output))))
-     ((org-caldav-background--interactive run)
-      (org-caldav-prepare-scheduled-deadline-timestamps
-       (org-caldav-get-org-files-for-sync))
-      (org-caldav-background--restart run "a timestamp was corrected"))
-     (t
-      (signal 'org-caldav-background-prompt nil)))))
+(defun org-caldav-background--export-done (run result output)
+  "Go on with RUN after its export gave RESULT, or nil.
+OUTPUT is what the second Emacs printed."
+  (cond
+   ((plist-get result :ics)
+    (setf (org-caldav-background--exported run) result)
+    (org-caldav-background--maybe-apply run))
+   ((not (eq (plist-get result :error) 'org-caldav-background-prompt))
+    (org-caldav-background--export-here
+     run (or (plist-get result :message) output)))
+   ((org-caldav-background--interactive run)
+    (org-caldav-prepare-scheduled-deadline-timestamps
+     (org-caldav-get-org-files-for-sync))
+    (org-caldav-background--restart run "a timestamp was corrected"))
+   (t
+    (signal 'org-caldav-background-prompt nil))))
 
 (defun org-caldav-background--export-here (run reason)
   "Export the Org files of RUN in this Emacs, because of REASON."
   (org-caldav-debug-print
    1 (format "Exporting in this Emacs, the second one cannot: %s" reason))
-  (org-caldav-background--delete-directory run)
   (org-caldav--call-in-context
    (lambda ()
      (let ((org-caldav--entries nil))
@@ -750,16 +844,16 @@ STATUS and OUTPUT are those of the second Emacs."
   (setf (org-caldav-background--key run) (org-caldav-background--current-key))
   (org-caldav-background--maybe-apply run))
 
-(defun org-caldav-background--delete-directory (run)
-  "Delete the directory of the export of RUN."
-  (when-let* ((directory (org-caldav-background--directory run)))
-    (setf (org-caldav-background--directory run) nil)
-    (delete-directory directory t)))
+(defun org-caldav-background--delete-directory (run directory)
+  "Delete DIRECTORY, which a second Emacs of RUN used."
+  (setf (org-caldav-background--directories run)
+        (remove directory (org-caldav-background--directories run)))
+  (delete-directory directory t))
 
 ;;; The second Emacs
 
 (defvar org-caldav-background--job nil
-  "In the second Emacs, a plist that says what to export.")
+  "In the second Emacs, a plist that says what to do.")
 
 (defun org-caldav-background--ask (type path description backend)
   "In the second Emacs, have the main one export the link of TYPE to PATH.
@@ -801,14 +895,31 @@ Both are values of `org-caldav-background--heading-ids'."
                    before after)))
 
 (defun org-caldav-background-export-batch ()
-  "In the second Emacs, export the Org files and write the result.
-The result goes to the file named on the command line, which is in a
-directory that only this export uses."
+  "In the second Emacs, export the Org files and write the result."
+  (org-caldav-background--write-result #'org-caldav-background--export-job))
+
+(defun org-caldav-background-timestamps-batch ()
+  "In the second Emacs, compute timestamps and write the result."
+  (org-caldav-background--write-result
+   (lambda (_directory)
+     (list :zone (org-caldav--zone)
+           :timestamps
+           (org-caldav-background--timestamps-of
+            (mapcar (pcase-lambda (`(,asked . ,file))
+                      (cons asked (with-temp-buffer
+                                    (set-buffer-multibyte nil)
+                                    (insert-file-contents-literally file)
+                                    (buffer-string))))
+                    (plist-get org-caldav-background--job :responses)))))))
+
+(defun org-caldav-background--write-result (function)
+  "In the second Emacs, call FUNCTION and write what it returns.
+This goes to the file named on the command line.  FUNCTION is called with
+the directory of the file, which nothing else uses."
   (let* ((file (pop command-line-args-left))
-         (directory (file-name-directory file))
          (result
           (condition-case err
-              (org-caldav-background--export-job directory)
+              (funcall function (file-name-directory file))
             (error (list :error (car err) :message (error-message-string err)))))
          (coding-system-for-write 'utf-8-emacs-unix)
          (print-length nil)
@@ -889,6 +1000,7 @@ Write nothing outside of DIRECTORY."
         org-caldav-select-tags org-caldav-exclude-tags
         org-caldav-skip-conditions org-caldav-sync-todo
         org-caldav-todo-deadline-schedule-warning-days
+        (org-caldav--zone)
         ;; Entries leave the export as they age.
         (and org-caldav-days-in-past (format-time-string "%F"))
         (mapcar (lambda (file)
@@ -1001,7 +1113,7 @@ Write nothing outside of DIRECTORY."
   (org-caldav-background--prepare-buffers)
   (cond
    ((not (equal (org-caldav-background--key run) (org-caldav-background--current-key)))
-    (org-caldav-background--restart run "the Org files changed"))
+    (org-caldav-background--restart run "the Org files or the time zone changed"))
    ((> (- (float-time) (org-caldav-background--ready run))
        org-caldav-background--max-age)
     ;; Waiting for the user is no reason to give up.
@@ -1022,10 +1134,7 @@ Write nothing outside of DIRECTORY."
   "Return non-nil if applying the changes can ask the user something."
   (or (eq org-caldav-delete-org-entries 'ask)
       (eq org-caldav-delete-calendar-entries 'ask)
-      (let ((org-caldav-event-list nil)
-            (org-caldav-previous-files nil))
-        (org-caldav-load-sync-state)
-        (org-caldav--missing-files))))
+      (org-caldav--call-with-saved-state #'org-caldav--missing-files)))
 
 (defun org-caldav-background--attempt (run)
   "Sync the events of RUN with the data it has.
@@ -1038,6 +1147,7 @@ files and the sync state are as before."
          (org-caldav-save-buffers nil)
          (org-caldav-event-list nil)
          (org-caldav-previous-files nil)
+         (org-caldav-previous-zone nil)
          (org-caldav-sync-result nil)
          (org-caldav-empty-calendar (null (org-caldav-background--etags run)))
          (org-caldav--entries nil)
@@ -1046,6 +1156,7 @@ files and the sync state are as before."
          (org-caldav--prepared
           (list :ics (plist-get (org-caldav-background--exported run) :ics)
                 :etags (org-caldav-background--etags run)
+                :timestamps (org-caldav-background--timestamps run)
                 :request (lambda (url &optional method data headers)
                            (let ((buffer (org-caldav-background--answer
                                           run url method data headers)))
@@ -1152,7 +1263,7 @@ arguments URL, METHOD, DATA and HEADERS are those of
                        '(new-in-org changed-in-org deleted-in-org
                                     new-in-cal changed-in-cal))
                  (assoc (car event) (org-caldav-background--etags run)))
-        (let ((url (org-caldav-background--event-url (car event))))
+        (let ((url (org-caldav--event-url (car event))))
           (unless (gethash url responses)
             (push url urls)))))
     urls))
@@ -1160,6 +1271,7 @@ arguments URL, METHOD, DATA and HEADERS are those of
 (defun org-caldav-background--save-attempt (run)
   "Save the sync state after the changes of RUN were made in Org."
   (setf (org-caldav-background--events run) org-caldav-event-list
+        (org-caldav-background--zone run) org-caldav-previous-zone
         (org-caldav-background--writes run)
         (nreverse (org-caldav-background--writes run))
         (org-caldav-background--unconfirmed run)
@@ -1188,7 +1300,8 @@ were, so that the next sync finds the change again."
          (org-caldav-event-list
           (append (seq-remove (lambda (event) (member (car event) unconfirmed))
                               (org-caldav-background--events run))
-                  saved)))
+                  saved))
+         (org-caldav-previous-zone (org-caldav-background--zone run)))
     (org-caldav-save-sync-state)))
 
 ;;; Sending the changes

@@ -44,6 +44,8 @@
 (require 'cl-lib)
 (require 'button)
 (require 'seq)
+(require 'dom)
+(require 'xml)
 
 (declare-function oauth2-url-retrieve-synchronously "ext:oauth2" (&rest args))
 (declare-function oauth2-auth-and-store "ext:oauth2" (&rest args))
@@ -478,7 +480,7 @@ It will be saved to disk between sessions.")
 Contains an alist with entries
   (calendar-id uid status action)
 
-with status = {new,changed,deleted}-in-{org,cal}
+with status = {new,changed,deleted}-in-{org,cal} or new-timestamps
 and  action = {org->cal, cal->org, error:org->cal, error:cal->org}.")
 
 (define-error 'org-caldav-no-answer "No answer from the CalDAV server")
@@ -493,7 +495,8 @@ This is a plist with these keys:
   :request  Function that answers a request, called with the
             arguments of `org-caldav-url-retrieve-synchronously'.
   :etags    What `org-caldav-get-event-etag-list' returns.
-  :ics      The Org files as iCalendar text.")
+  :ics      The Org files as iCalendar text.
+  :timestamps  What `org-caldav--get-timestamps' returns.")
 
 (defvar org-caldav--entries nil
   "During a sync, the value of `org-caldav--read-entries'.")
@@ -523,6 +526,11 @@ There was a warning about each of them in this session.")
 
 (defvar org-caldav-previous-files nil
   "Files that were synced during previous run.")
+
+(defvar org-caldav-previous-zone nil
+  "What the previous run computed the timestamps of imported events for.
+This is a cons cell (ZONE . UIDS).  ZONE is a value of `org-caldav--zone',
+and UIDS are the events whose timestamps are still to correct.")
 
 (defmacro org-caldav--suppress-obsolete-warning (var body)
   "Macro for compatibility.
@@ -804,16 +812,46 @@ Also sets `org-caldav-empty-calendar' if calendar is empty."
   "Return all ics files and etags from PROPERTIES."
   (let (prop files)
     (while (setq prop (pop properties))
-      (let ((url (car prop))
+      (let ((uid (org-caldav--href-uid (car prop)))
 	    (etag (plist-get (cdr prop) 'DAV:getetag)))
-      (if (string-match (concat ".*/\\(.+\\)\\" org-caldav-uuid-extension "/?$") url)
-	  (setq url (match-string 1 url))
-	(setq url nil))
       (when (string-match "\"\\(.*\\)\"" etag)
 	(setq etag (match-string 1 etag)))
-      (when (and url etag)
-	(push (cons (url-unhex-string url) etag) files))))
+      (when (and uid etag)
+	(push (cons uid etag) files))))
     files))
+
+(defun org-caldav--href-uid (href)
+  "Return the UID of the event at HREF, or nil if it is not an event."
+  (when (string-match (concat ".*/\\(.+\\)\\" org-caldav-uuid-extension "/?$") href)
+    (url-unhex-string (match-string 1 href))))
+
+(defun org-caldav--parse-multistatus (response)
+  "Return what RESPONSE says about each resource, as a list of alists.
+RESPONSE is an answer of the server with its headers.  The keys are
+`href', `getetag' and `calendar-data', and the values are strings, which
+are empty for what is missing."
+  (with-temp-buffer
+    (insert (decode-coding-string response 'utf-8))
+    (goto-char (point-min))
+    (re-search-forward "\r?\n\r?\n")
+    (let* ((libxml (and (fboundp 'libxml-available-p) (libxml-available-p)))
+	   ;; libxml leaves the namespace out of the names.
+	   (tag (lambda (name &optional namespace)
+		  (if libxml name (intern (format "%s%s" (or namespace "DAV:") name)))))
+	   (tree (if libxml
+		     (libxml-parse-xml-region (point) (point-max))
+		   (car (xml-parse-region (point) (point-max) nil nil 'symbol-qnames)))))
+      (unless (eq (dom-tag tree) (funcall tag 'multistatus))
+	(error "The CalDAV server did not answer with a list of events"))
+      (mapcar
+       (lambda (resource)
+	 (mapcar
+	  (pcase-lambda (`(,name . ,namespace))
+	    (let ((node (car (dom-by-tag resource (funcall tag name namespace)))))
+	      (cons name (string-trim
+			  (apply #'concat (seq-filter #'stringp (dom-children node)))))))
+	  '((href) (getetag) (calendar-data . "urn:ietf:params:xml:ns:caldav"))))
+       (dom-by-tag tree (funcall tag 'response))))))
 
 (defun org-caldav-get-event-etag-list ()
   "Return list of events with associated etag from remote calendar.
@@ -858,7 +896,7 @@ If retrieve fails, do `org-caldav-retry-attempts' retries."
 		(< counter org-caldav-retry-attempts))
       (with-current-buffer
 	  (org-caldav-url-retrieve-synchronously
-	   (concat (org-caldav-events-url) (url-hexify-string uid) org-caldav-uuid-extension))
+	   (org-caldav--event-url uid))
 	(goto-char (point-min))
 	(cond
 	 ((looking-at "HTTP.*2[0-9][0-9]")
@@ -887,16 +925,20 @@ If retrieve fails, do `org-caldav-retry-attempts' retries."
         (beginning-of-line)
         (unless with-headers
 	  (delete-region (point-min) (point)))
-        (save-excursion
-	  (while (re-search-forward "\^M" nil t)
-	    (replace-match "")))
-        ;; Join lines because of bug in icalendar parsing.
-        (save-excursion
-	  (while (re-search-forward "^ " nil t)
-	    (delete-char -2)))
+	(org-caldav--unfold)
         (org-caldav-debug-print 2 (format "Content of event UID %s: " uid)
 			        (buffer-string))))
     eventbuffer))
+
+(defun org-caldav--unfold ()
+  "Prepare the iCalendar text after point for the parser."
+  (save-excursion
+    (while (re-search-forward "\^M" nil t)
+      (replace-match "")))
+  ;; Join lines because of bug in icalendar parsing.
+  (save-excursion
+    (while (re-search-forward "^ " nil t)
+      (delete-char -2))))
 
 (defun org-caldav-convert-buffer-to-crlf ()
   "Converts local buffer to the dos format using crlf at the end
@@ -1099,6 +1141,10 @@ Are you really sure? ")))
       (setq org-caldav-event-list nil)
       (setq org-caldav-sync-result nil)
       (message "Done"))))
+
+(defun org-caldav--event-url (uid)
+  "Return the URL of the event UID."
+  (concat (org-caldav-events-url) (url-hexify-string uid) org-caldav-uuid-extension))
 
 (defun org-caldav-events-url ()
   "Return URL for events."
@@ -1360,7 +1406,8 @@ caller saves the sync state."
   (setq org-caldav--entries nil)
   (unless resume
     (setq org-caldav-event-list nil
-	  org-caldav-previous-files nil)
+	  org-caldav-previous-files nil
+	  org-caldav-previous-zone nil)
     (org-caldav-load-sync-state)
     ;; Check if org files were removed.
     (let ((missing (org-caldav--missing-files)))
@@ -1398,6 +1445,7 @@ Are you sure you want to sync? "
     (org-caldav-update-events-in-cal
      (and (buffer-live-p org-caldav-ics-buffer) org-caldav-ics-buffer)))
   (when (org-caldav-sync-do-cal->org)
+    (org-caldav--update-timestamps)
     (org-caldav-update-events-in-org)))
 
 (defun org-caldav--org-files ()
@@ -1440,7 +1488,7 @@ An entry that is there but that Org does not find is not gone."
 (defun org-caldav--read-entries ()
   "Read the entries with an ID in the synced Org files.
 Return a hash table from ID to (MARKER IMPORTED REPLY).  MARKER is
-nil in an entry without a REPLY property.
+nil in an entry that is not imported and has no REPLY property.
 
 Also tell Org in which file each ID is.  Org would otherwise read all
 of its files again to find an ID it does not know."
@@ -1459,11 +1507,11 @@ of its files again to find an ID it does not know."
 		      (drawer (org-caldav--skip-heading))
 		      (id (org-caldav--drawer-value "ID" drawer)))
 		 (when id
-		   (let ((reply (org-caldav--drawer-value "REPLY" drawer)))
+		   (let ((imported (org-caldav--drawer-value "ICAL_EVENT" drawer))
+			 (reply (org-caldav--drawer-value "REPLY" drawer)))
 		     (puthash id
-			      (list (when reply (copy-marker beg))
-				    (org-caldav--drawer-value "ICAL_EVENT" drawer)
-				    reply)
+			      (list (when (or imported reply) (copy-marker beg))
+				    imported reply)
 			      entries))
 		   (unless (equal (gethash id org-id-locations) location)
 		     (puthash id location org-id-locations))))))))))
@@ -1567,12 +1615,15 @@ Should I try to resume? "))))
   "Return a one-line summary of the last sync."
   (if (null org-caldav-sync-result)
       "org-caldav sync: no changes."
-    (let ((cal->org 0) (org->cal 0) (reply 0)
+    (let ((cal->org 0) (org->cal 0) (reply 0) (timestamps 0)
 	  (deleted 0) (errors 0))
       (dolist (entry org-caldav-sync-result)
 	(let ((action (nth 3 entry)))
 	  (cond
-	   ((eq action 'cal->org) (cl-incf cal->org))
+	   ((eq action 'cal->org)
+	    (if (eq (nth 2 entry) 'new-timestamps)
+		(cl-incf timestamps)
+	      (cl-incf cal->org)))
 	   ((eq action 'org->cal)
 	    (if (eq (nth 2 entry) 'reply-pushed)
 		(cl-incf reply)
@@ -1585,6 +1636,8 @@ Should I try to resume? "))))
       (let ((parts nil))
 	(when (> cal->org 0)
 	  (push (format "%d imported" cal->org) parts))
+	(when (> timestamps 0)
+	  (push (format "%d with new timestamps" timestamps) parts))
 	(when (> org->cal 0)
 	  (push (format "%d exported" org->cal) parts))
 	(when (> reply 0)
@@ -3452,6 +3505,252 @@ caller's intent is to fully replace the block."
     (insert indent ts "\n"))
   (org-caldav--ensure-blank-line-before-timestamp))
 
+(defconst org-caldav--timestamps-version 1
+  "Number that grows when `org-caldav--event-timestamps' gives other results.
+The next sync then corrects the timestamps of all imported events.")
+
+(defconst org-caldav--multiget-size 50
+  "Number of events to ask the server for in one request.")
+
+(defun org-caldav--zone ()
+  "Return what the timestamps of an imported event depend on.
+This is a list (VERSION (DAY . OFFSET)...).  VERSION is
+`org-caldav--timestamps-version'.  The rest describes the local time
+zone, as the days since 1970 on which clocks changed, and their offset
+from UTC after it.  Two zones can have the same offset today, such as
+London and UTC in winter.
+
+The first DAY is where the description begins, five years ago.  It ends
+with next year, like `org-caldav--horizon'.  So a new year changes it."
+  (let* ((year (decoded-time-year (decode-time)))
+	 (days (mapcar (lambda (year)
+			 (/ (time-convert (encode-time 0 0 0 1 1 year t) 'integer) 86400))
+		       (list (- year 5) (+ year 2))))
+	 (day (car days))
+	 offset changes)
+    (while (< day (cadr days))
+      (let ((now (car (current-time-zone (* 86400 day)))))
+	(unless (eql now offset)
+	  (push (cons day now) changes)
+	  (setq offset now)))
+      (setq day (1+ day)))
+    (cons org-caldav--timestamps-version (nreverse changes))))
+
+(defun org-caldav--outdated-uids (events)
+  "Return the UIDs of EVENTS whose timestamps the sync has to check.
+These are the imported ones, if the previous sync was in another time
+zone.  An entry that comes from Org keeps the hours that it has there."
+  (let ((zone (equal (org-caldav--zone) (car org-caldav-previous-zone)))
+	(uids (cdr org-caldav-previous-zone)))
+    (unless (or (and zone (null uids))
+		(eq org-caldav-sync-changes-to-org 'title-only))
+      (seq-filter (lambda (uid)
+		    (and (nth 1 (gethash uid (org-caldav--entries)))
+			 (or (not zone) (member uid uids))))
+		  (mapcar #'car events)))))
+
+(defun org-caldav--temporary-status-p (status)
+  "Return non-nil if a later request may get another answer than STATUS."
+  (or (memq status '(408 425 429))
+      ;; 501 is about a method that the server does not have.
+      (and (>= status 500) (/= status 501))))
+
+(defun org-caldav--timestamps-request (asked)
+  "Return a request for the event ASKED, as (URL METHOD DATA HEADERS).
+If ASKED is a list of UIDs, the request is for all of them."
+  (if (stringp asked)
+      (list (org-caldav--event-url asked) "GET" nil nil)
+    (let* ((url (org-caldav-events-url))
+	   ;; Encoded as servers do it, some of which compare the text.
+	   (path (mapconcat (lambda (part) (url-hexify-string (url-unhex-string part)))
+			    (split-string (url-filename (url-generic-parse-url url)) "/")
+			    "/")))
+      (list url "REPORT"
+	    (concat "<?xml version=\"1.0\" encoding=\"utf-8\" ?>\n"
+		    "<C:calendar-multiget xmlns:D=\"DAV:\""
+		    " xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+		    "<D:prop><C:calendar-data/></D:prop>"
+		    (mapconcat (lambda (uid)
+				 (format "<D:href>%s%s%s</D:href>"
+					 path (url-hexify-string uid)
+					 org-caldav-uuid-extension))
+			       asked "")
+		    "</C:calendar-multiget>\n")
+	    '(("Depth" . "1") ("Content-type" . "text/xml"))))))
+
+(defun org-caldav--ics-timestamps (ics)
+  "Return the timestamps of the event ICS, or what is wrong with it as a string."
+  (condition-case err
+      (with-temp-buffer
+	(set-buffer-multibyte nil)
+	(insert (encode-coding-string ics 'utf-8))
+	(goto-char (point-min))
+	(org-caldav--unfold)
+	(let ((event (org-caldav-convert-event-or-todo--from-buffer nil)))
+	  (org-caldav--event-timestamps (plist-get event :master)
+					(plist-get event :exceptions)
+					(plist-get event :exdates))))
+    (error (error-message-string err))))
+
+(defun org-caldav--response-timestamps (asked response)
+  "Return the timestamps of the events in RESPONSE, as an alist from UID.
+RESPONSE is the answer of the server, with its headers, to the
+`org-caldav--timestamps-request' for ASKED.
+
+A value is a list of timestamps, nil if the server does not have the
+event, or a string that says why there are none.  An event that is
+missing in the alist needs a request of its own."
+  (let* ((status (if (string-match "\\`HTTP[^ ]* \\([0-9]+\\)" response)
+		     (string-to-number (match-string 1 response))
+		   0))
+	 (failure (format "The server answered with status %d" status)))
+    (cond
+     ((stringp asked)
+      (list (cons asked
+		  (cond ((memq status '(404 410)) nil)
+			((<= 200 status 299)
+			 (org-caldav--ics-timestamps
+			  (decode-coding-string
+			   (substring response (string-match "BEGIN:VCALENDAR\\|\\'" response))
+			   'utf-8)))
+			(t failure)))))
+     ((= status 207)
+      (delq nil
+	    (mapcar
+	     (lambda (resource)
+	       (let-alist resource
+		 ;; Only the answer to its own request tells that an event is
+		 ;; gone.  It was in the list of the server just before.
+		 (when-let* ((uid (org-caldav--href-uid .href))
+			     ((not (string-empty-p .calendar-data))))
+		   (cons uid (org-caldav--ics-timestamps .calendar-data)))))
+	     (ignore-errors (org-caldav--parse-multistatus response)))))
+     ;; Requests for each event would not help.
+     ((org-caldav--temporary-status-p status)
+      (mapcar (lambda (uid) (cons uid failure)) asked)))))
+
+(defun org-caldav--get-timestamps (uids)
+  "Return a hash table from each of UIDS to its timestamps.
+The values are as in `org-caldav--response-timestamps'."
+  (let* ((prepared (plist-get org-caldav--prepared :timestamps))
+	 (timestamps (or prepared (make-hash-table :test #'equal)))
+	 (ask (lambda (asked)
+		(let ((buffer (apply #'org-caldav-url-retrieve-synchronously
+				     (org-caldav--timestamps-request asked))))
+		  (pcase-dolist (`(,uid . ,value)
+				 (org-caldav--response-timestamps
+				  asked (with-current-buffer buffer (buffer-string))))
+		    (puthash uid value timestamps))
+		  (kill-buffer buffer)))))
+    (unless prepared
+      (mapc ask (seq-partition uids org-caldav--multiget-size)))
+    ;; Not every server can answer for several events.
+    (mapc ask (org-caldav--missing-timestamps uids timestamps))
+    timestamps))
+
+(defun org-caldav--missing-timestamps (uids timestamps)
+  "Return those of UIDS that the hash table TIMESTAMPS does not have."
+  (seq-filter (lambda (uid) (eq 'missing (gethash uid timestamps 'missing))) uids))
+
+(defun org-caldav--replace-timestamps (marker timestamps)
+  "Give the entry at MARKER the TIMESTAMPS, if it has others.
+Return non-nil if this changed the entry.  Nothing else in it changes.
+An entry whose text does not begin with a timestamp stays as it is."
+  (org-with-point-at marker
+    (let ((regexp (concat "\\([ \t]*\\)" org-tsr-regexp "[ \t]*$"))
+	  changed)
+      (when (string-match "\\`[A-Z]+: " (or (car timestamps) ""))
+	(let ((planning (concat (match-string 0 (car timestamps)) org-tsr-regexp)))
+	  (forward-line)
+	  (when (and (looking-at-p org-planning-line-re)
+		     (re-search-forward planning (line-end-position) t)
+		     (not (equal (match-string 0) (car timestamps))))
+	    (replace-match (car timestamps) t t)
+	    (setq changed t))
+	  (setq timestamps (cdr timestamps))))
+      (goto-char marker)
+      (org-end-of-meta-data t)
+      (when (and timestamps (looking-at regexp))
+	(let ((beg (point))
+	      (indent (match-string 1)))
+	  (while (and (not (eobp)) (looking-at regexp))
+	    (forward-line))
+	  (let* ((end (point-marker))
+		 (old (buffer-substring-no-properties beg end)))
+	    (unless (equal timestamps (split-string old "\n" t "[ \t]+"))
+	      ;; Before the old ones, so that markers at the next heading stay.
+	      (goto-char beg)
+	      (insert (mapconcat (lambda (timestamp) (concat indent timestamp))
+				 timestamps "\n")
+		      (if (string-suffix-p "\n" old) "\n" ""))
+	      (delete-region (point) end)
+	      (setq changed t)))))
+      changed)))
+
+(defun org-caldav--correct-timestamps (event timestamps)
+  "Give the entry of EVENT in Org the TIMESTAMPS, if it has others."
+  (let* ((marker (car (gethash (car event) (org-caldav--entries))))
+	 (md5 (lambda ()
+		(org-with-point-at marker
+		  (md5 (buffer-substring-no-properties (org-entry-beginning-position)
+						       (org-entry-end-position))))))
+	 (synced (equal (org-caldav-event-md5 event) (funcall md5))))
+    (when (org-caldav--replace-timestamps marker timestamps)
+      (org-caldav-debug-print
+       1 (format "Event UID %s: New timestamps" (car event)))
+      ;; A change that the user made in Org still counts as one.
+      (when synced
+	(org-caldav-event-set-md5 event (funcall md5)))
+      (push (list org-caldav-calendar-id (car event) 'new-timestamps 'cal->org)
+	    org-caldav-sync-result)
+      (when org-caldav-save-buffers
+	(marker-buffer marker)))))
+
+(defun org-caldav--update-timestamps ()
+  "Correct the timestamps of imported entries after a change of the time zone.
+Events that the sync is about to import do not need this.  Without an
+answer for some event, the next sync tries it again."
+  (let* ((zone (org-caldav--zone))
+	 (uids (org-caldav--outdated-uids
+		(seq-remove (lambda (event)
+			      (eq (org-caldav-event-status event) 'changed-in-cal))
+			    org-caldav-event-list)))
+	 ;; An entry can stay after its event is gone.
+	 (etags (when uids (org-caldav-get-event-etag-list)))
+	 buffers left)
+    (when (setq uids (seq-filter (lambda (uid) (assoc uid etags)) uids))
+      (org-caldav-debug-print
+       1 (format "=== Checking the timestamps of %d events" (length uids)))
+      (let ((timestamps (org-caldav--get-timestamps uids)))
+	(dolist (uid uids)
+	  (condition-case err
+	      (pcase (gethash uid timestamps)
+		('nil nil)
+		((and (pred stringp) failure) (error "%s" failure))
+		(value (cl-pushnew
+			(org-caldav--atomically
+			 (lambda ()
+			   (org-caldav--correct-timestamps
+			    (org-caldav-search-event uid) value)))
+			buffers)))
+	    (error
+	     (org-caldav-debug-print
+	      1 (format "Event UID %s: No new timestamps: %s"
+			uid (error-message-string err)))
+	     (push uid left)
+	     (push (list org-caldav-calendar-id uid 'new-timestamps 'error:cal->org)
+		   org-caldav-sync-result)))))
+      (dolist (buffer (delq nil buffers))
+	(with-current-buffer buffer
+	  (let ((inhibit-message t))
+	    (save-buffer)))))
+    (setq org-caldav-previous-zone
+	  (cond ((not (eq org-caldav-sync-changes-to-org 'title-only))
+		 (cons zone left))
+		;; New events get the hours of this zone, others keep theirs.
+		((equal zone (car org-caldav-previous-zone))
+		 org-caldav-previous-zone)))))
+
 (defun org-caldav--subseries-base-uid (uid)
   "Extract the base UID from a Google Calendar sub-series UID.
 When a recurring event is edited with \"this and following events\",
@@ -3486,6 +3785,11 @@ See also `org-caldav-save-directory'."
                   (print-level nil))
 	            (prin1-to-string org-caldav-files))
       ")\n")
+    (insert "(setq org-caldav-previous-zone '"
+	    (let ((print-length nil)
+		  (print-level nil))
+	      (prin1-to-string org-caldav-previous-zone))
+	    ")\n")
     ;; Save it.
     (write-region (point-min) (point-max)
 		  (org-caldav-sync-state-filename org-caldav-calendar-id)
@@ -3499,6 +3803,15 @@ See also `org-caldav-save-directory'."
 	(insert-file-contents filename)
 	(eval-buffer)))))
 
+(defun org-caldav--call-with-saved-state (function)
+  "Call FUNCTION with the sync state on disk in effect.
+A global event list would make the next sync resume from it."
+  (let ((org-caldav-event-list nil)
+	(org-caldav-previous-files nil)
+	(org-caldav-previous-zone nil))
+    (org-caldav-load-sync-state)
+    (funcall function)))
+
 (defun org-caldav-audit-saved-state ()
   "Correct the saved sync state where it takes an event for deleted in Org.
 An event whose ID is still in a synced Org file is marked as synced.
@@ -3511,21 +3824,19 @@ this is for who inspects the saved state."
       (org-caldav--call-with-calendar
        calendar
        (lambda ()
-	 ;; The next sync would resume from a global list.
-	 (let ((org-caldav-event-list nil)
-	       (org-caldav-previous-files nil)
-	       (before corrected))
-	   (org-caldav-load-sync-state)
-	   (dolist (event (org-caldav-filter-events 'deleted-in-org))
-	     (if (org-caldav--id-in-files-p (car event))
-		 (progn
-		   (org-caldav-event-set-status event 'synced)
-		   (cl-incf corrected))
-	       (cl-incf gone)))
-	   (when (> corrected before)
-	     ;; This is what the state saves as the files of the last sync.
-	     (let ((org-caldav-files org-caldav-previous-files))
-	       (org-caldav-save-sync-state)))))))
+	 (org-caldav--call-with-saved-state
+	  (lambda ()
+	    (let ((before corrected))
+	      (dolist (event (org-caldav-filter-events 'deleted-in-org))
+		(if (org-caldav--id-in-files-p (car event))
+		    (progn
+		      (org-caldav-event-set-status event 'synced)
+		      (cl-incf corrected))
+		  (cl-incf gone)))
+	      (when (> corrected before)
+		;; This is what the state saves as the files of the last sync.
+		(let ((org-caldav-files org-caldav-previous-files))
+		  (org-caldav-save-sync-state)))))))))
     (message "org-caldav audit: %d event(s) still in Org, now marked as synced, \
 and %d deleted in Org."
 	     corrected gone)))

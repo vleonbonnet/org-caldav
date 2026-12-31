@@ -56,6 +56,25 @@ It returns nil, a status to answer with, or `silent' not to answer.")
          (funcall respond 207
                   (concat "<?xml version='1.0'?><D:multistatus xmlns:D='DAV:'><D:response><D:href>/cal/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:getetag>\"0\"</D:getetag></D:prop></D:propstat></D:response>"
                           (apply #'concat responses) "</D:multistatus>"))))
+      ("REPORT"
+       (let (responses)
+         (with-temp-buffer
+           (insert body)
+           (goto-char (point-min))
+           (while (re-search-forward "<D:href>\\([^<]*/\\([^<]*\\)\\.ics\\)</D:href>" nil t)
+             (let* ((href (match-string 1))
+                    (uid (url-unhex-string (match-string 2)))
+                    (event (gethash uid org-caldav-test-events)))
+               (push (concat "<D:response><D:href>" href "</D:href>"
+                             (if event
+                                 (format "<D:propstat><D:prop><D:getetag>%s</D:getetag><C:calendar-data>%s</C:calendar-data></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+                                         (car event) (xml-escape-string (cdr event)))
+                               "<D:status>HTTP/1.1 404 Not Found</D:status>")
+                             "</D:response>")
+                     responses))))
+         (funcall respond 207
+                  (concat "<?xml version='1.0'?><D:multistatus xmlns:D='DAV:' xmlns:C='urn:ietf:params:xml:ns:caldav'>"
+                          (apply #'concat responses) "</D:multistatus>"))))
       ("GET" (if event (funcall respond 200 (cdr event)) (funcall respond 404)))
       ("PUT" (org-caldav-test-put uid (decode-coding-string body 'utf-8))
        (funcall respond 201))
@@ -290,7 +309,7 @@ sync state on disk."
               nil))
       (org-caldav-test-sync)
       (should (= edits 1)))
-    (should (string-match-p "Starting over: the Org files changed" (org-caldav-test-debug-text)))
+    (should (string-match-p "Starting over: the Org files or the time zone changed" (org-caldav-test-debug-text)))
     (should (string-match-p "^\\* Meeting edited" (org-caldav-test-text inbox)))
     (should (= 1 (org-caldav-test-count (org-caldav-test-text inbox) "First")))
     (should (string-match-p "SUMMARY:Meeting edited" (org-caldav-test-event "one")))))

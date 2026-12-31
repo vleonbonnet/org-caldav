@@ -79,6 +79,22 @@ An entry that you wrote in Org keeps its repeater when its event changes in the 
 
 Only one day of a rule such as =FREQ=WEEKLY;BYDAY=MO,WE= is imported, the one on which the event starts.
 
+* Another time zone
+
+A timestamp in Org has no time zone.  An imported event has the hours of the place where the sync imported it, and these are wrong after a journey.
+
+The saved state therefore records the time zone of these hours.  The first sync in another time zone gets all imported events from the server and corrects their timestamps.  So does the first sync with a state that has no such record yet, and the first one of each year, because the timestamps of a series without an end count until the end of next year.
+
+This sync changes nothing but the timestamps between the drawers of an entry and its text:
+
+- It also replaces timestamps that you changed or added there.
+- An entry whose text does not begin with a timestamp stays as it is.
+- An entry that you wrote in Org keeps its hours, and is not exported because of the change.  If you edit the entry later, its event gets the hours that are in Org.  An imported task counts as an entry that you wrote.
+- An entry keeps its hours if its event is gone from the calendar, or if it is in a file that is not synced.
+- With the sync direction =org->cal=, or with ~org-caldav-sync-changes-to-org~ set to =title-only=, nothing is corrected.
+
+If the server does not give some events, the others are corrected, and the next sync asks for the rest.
+
 * A sync that leaves Emacs usable
 
 With ~org-caldav-background~, =curl= sends the requests and a second Emacs exports a copy of the Org files.  Your Emacs only applies the changes, once it is idle, and undoes them if you start typing.  A sync that waited for the server stopped Emacs for 1 to 12 seconds, often just as the user came back to it.
@@ -89,6 +105,9 @@ These times are how long Emacs was busy, on one Mac with several hundred events:
 |---------------------------+------------+----------------|
 | Nothing changed           | 1.25 s     | 0.001 s        |
 | After an edit of the file | 4.76 s     | 0.06 to 0.09 s |
+| In another time zone      | 2.6 s      | 0.15 s         |
+
+The last line is for 460 events on a local server.  In the background, this sync took 3.4 s in all.
 
 ~org-caldav-debug-buffer~ lists each pause of more than 20 ms.
 
