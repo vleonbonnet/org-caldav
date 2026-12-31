@@ -3544,6 +3544,37 @@ See also `org-caldav-save-directory'."
 	(insert-file-contents filename)
 	(eval-buffer)))))
 
+(defun org-caldav-audit-saved-state ()
+  "Correct the saved sync state where it takes an event for deleted in Org.
+An event whose ID is still in a synced Org file is marked as synced.
+This does not contact the server.  A sync finds the deletions anew, so
+this is for who inspects the saved state."
+  (interactive)
+  (let ((corrected 0)
+	(gone 0))
+    (dolist (calendar (or org-caldav-calendars (list nil)))
+      (org-caldav--call-with-calendar
+       calendar
+       (lambda ()
+	 ;; The next sync would resume from a global list.
+	 (let ((org-caldav-event-list nil)
+	       (org-caldav-previous-files nil)
+	       (before corrected))
+	   (org-caldav-load-sync-state)
+	   (dolist (event (org-caldav-filter-events 'deleted-in-org))
+	     (if (org-caldav--id-in-files-p (car event))
+		 (progn
+		   (org-caldav-event-set-status event 'synced)
+		   (cl-incf corrected))
+	       (cl-incf gone)))
+	   (when (> corrected before)
+	     ;; This is what the state saves as the files of the last sync.
+	     (let ((org-caldav-files org-caldav-previous-files))
+	       (org-caldav-save-sync-state)))))))
+    (message "org-caldav audit: %d event(s) still in Org, now marked as synced, \
+and %d deleted in Org."
+	     corrected gone)))
+
 (defun org-caldav-sync-state-filename (id)
   "Return filename for saving the sync state of calendar with ID."
   (expand-file-name

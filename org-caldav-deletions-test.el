@@ -400,6 +400,33 @@ In BODY, the function `sync' runs the command it is given, and returns
                          '("a@x" "m1" "m2" "m4")
                        '("m4")))))))
 
+(ert-deftest org-caldav-deletions-audit ()
+  "The audit corrects the saved state, and leaves the next sync alone."
+  (org-caldav-test-with-calendar (org-caldav-deletions-test-meetings 3)
+    (org-caldav-deletions-test-in 'background
+      (sync #'org-caldav-sync)
+      (org-caldav-deletions-test-delete-entries inbox 1)
+      (let ((org-caldav-event-list (funcall state))
+            (org-caldav-files '("/former.org")))
+        (org-caldav-event-set-status (org-caldav-search-event "m1") 'deleted-in-org)
+        (org-caldav-event-set-status (org-caldav-search-event "m2") 'deleted-in-org)
+        (org-caldav-save-sync-state))
+      (setq org-caldav-calendars '((:calendar-id "cal") (:calendar-id "never synced")))
+      (should (equal (org-caldav-audit-saved-state)
+                     "org-caldav audit: 1 event(s) still in Org, now marked as synced, and 1 deleted in Org."))
+      (should (equal (mapcar (lambda (event) (cons (car event) (org-caldav-event-status event)))
+                             (funcall state))
+                     '(("m1" . deleted-in-org) ("m2" . synced) ("m3" . synced))))
+      (let ((org-caldav-previous-files nil)
+            (org-caldav-event-list nil))
+        (org-caldav-load-sync-state)
+        (should (equal org-caldav-previous-files '("/former.org"))))
+      (should (equal (directory-files org-caldav-save-directory nil "\\`org-caldav-.*\\.el\\'")
+                     (list (file-name-nondirectory (org-caldav-sync-state-filename "cal")))))
+      ;; Nothing for the next sync to resume.
+      (should-not org-caldav-event-list)
+      (should-not org-caldav-previous-files))))
+
 ;;; Changes to an event without an entry
 
 (ert-deftest org-caldav-deletions-changed-and-gone ()
