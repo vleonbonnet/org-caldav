@@ -688,6 +688,42 @@ sync state on disk."
         (should (string-match-p "Exporting in this Emacs" (org-caldav-test-debug-text)))
         (should (org-caldav-test-event "one"))))))
 
+(ert-deftest org-caldav-background-description-function ()
+  "The user's function changes each description, and its error stops one event."
+  (org-caldav-test-with-calendar ""
+    (let ((put (lambda (uid description)
+                 (org-caldav-test-put
+                  uid (org-caldav-test-ics
+                       uid uid (format "DESCRIPTION:%s\r\n" description)))))
+          (org-caldav-description-function
+           (lambda (description)
+             (when (string-search "bad" description)
+               (error "Bad description"))
+             (string-remove-suffix "Join here" description))))
+      (funcall put "a@x" "Agenda. Join here")
+      (funcall put "b@x" "Join here")
+      (funcall put "c@x" "bad")
+      (funcall put "d@x" "* Starred")
+      (org-caldav-test-sync)
+      (let ((text (org-caldav-test-text inbox)))
+        (should (string-match-p "^Agenda\\. ?$" text))
+        (should-not (string-match-p "Join here" text))
+        ;; What the function returns is escaped as well.
+        (should (string-match-p "^\u200b\\* Starred$" text))
+        (should (string-match-p "^\\* b@x" text))
+        (should-not (string-match-p "^\\* c@x" text)))
+      (should (member '("cal" "c@x" new-in-cal error:cal->org) org-caldav-sync-result))
+      ;; For a change too.
+      (funcall put "a@x" "Notes. Join here")
+      (org-caldav-test-sync)
+      (should (string-match-p "^Notes\\. ?$" (org-caldav-test-text inbox)))
+      (should-not (string-match-p "Agenda\\|Join here" (org-caldav-test-text inbox)))
+      ;; Without a function, the text is that of the calendar.
+      (setq org-caldav-description-function nil)
+      (funcall put "a@x" "Plain. Join here")
+      (org-caldav-test-sync)
+      (should (string-match-p "^Plain\\. Join here$" (org-caldav-test-text inbox))))))
+
 (ert-deftest org-caldav-background-bindings ()
   "Settings given for one sync are in effect in all of its steps."
   (org-caldav-test-with-calendar org-caldav-test-meeting

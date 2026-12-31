@@ -434,6 +434,13 @@ the unit tests to fail otherwise."
   :type '(choice (const :tag "Zero width space (U+200B)" zero-width-space)
                  (const :tag "Space" space)))
 
+(defcustom org-caldav-description-function nil
+  "Function that changes the description of an imported event, or nil.
+It is called with the description from the calendar, and returns the
+text to insert in Org, which can be empty.  Use it for example to
+remove what a meeting service adds to each invitation."
+  :type '(choice (const :tag "Leave as it is" nil) function))
+
 (defcustom org-caldav-description-blank-line-before t
   "Whether DESCRIPTION inserted into org should be preceded by blank line."
   :type 'boolean)
@@ -2962,6 +2969,9 @@ Returns nil for unknown values."
     (_           nil)))
 
 (defun org-caldav--insert-description (description)
+  (when (and org-caldav-description-function
+             (> (length description) 0))
+    (setq description (funcall org-caldav-description-function description)))
   (when (> (length description) 0)
     (when org-caldav-description-blank-line-before (newline))
     (let ((beg (point)))
