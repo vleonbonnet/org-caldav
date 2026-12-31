@@ -615,14 +615,36 @@ of the first one."
       (delete-file file))
     (should (equal (nreverse shown) '(6 8 15 20 22 27 29)))))
 
+(ert-deftest org-caldav-timestamps-insert ()
+  "An entry without timestamps gets them, and the next entry stays where it is."
+  (let ((org-adapt-indentation nil))
+    (pcase-dolist (`(,before ,after)
+                   '(("* A\n" "* A\n\n<1>\n<2>\n") ("* A" "* A\n\n<1>\n<2>")
+                     ("* A\n:PROPERTIES:\n:ID: a\n:END:\n" "* A\n:PROPERTIES:\n:ID: a\n:END:\n\n<1>\n<2>\n")
+                     ("* A\n\nText\n" "* A\n\n<1>\n<2>\nText\n") ("* A\n\n\n" "* A\n\n\n<1>\n<2>\n")))
+      (dolist (next (if (string-suffix-p "\n" before) '("" "* B\n") '("")))
+        (with-temp-buffer
+          (org-mode)
+          (insert before next)
+          (let* ((dates (lambda (text)
+                          (string-replace "<2>" "<2027-01-12 Tue 09:00>"
+                                          (string-replace "<1>" "<2027-01-05 Tue 09:00>" text))))
+                 (marker (copy-marker (1+ (length before)))))
+            (org-caldav--replace-timestamps
+             (copy-marker 1) '("<2027-01-05 Tue 09:00>" "<2027-01-12 Tue 09:00>") t)
+            (should (equal (buffer-string) (funcall dates (concat after next))))
+            (unless (equal next "")
+              (should (equal next (buffer-substring marker (point-max)))))))))))
+
 (ert-deftest org-caldav-timestamps-replace-repeaters ()
   "All repeaters of an entry are replaced when its event changes."
   (let ((org-inhibit-startup t))
     (with-temp-buffer
       (org-mode)
       (insert "* Standup\n:PROPERTIES:\n:ID: a\n:END:\n\n<2027-01-06 Wed 10:00-10:30 +1w>\n<2027-01-08 Fri 10:00-10:30 +1w>\nText\n<2027-01-09 Sat>\n")
-      (org-caldav--replace-bare-timestamps
-       "" '("<2027-01-05 Tue 10:00-10:30 +1w>" "<2027-01-07 Thu 10:00-10:30 +1w>" "<2027-01-08 Fri 11:00 +1w>"))
+      (org-caldav--replace-timestamps
+       (copy-marker (point-min))
+       '("<2027-01-05 Tue 10:00-10:30 +1w>" "<2027-01-07 Thu 10:00-10:30 +1w>" "<2027-01-08 Fri 11:00 +1w>"))
       (should (equal (buffer-string)
                      "* Standup\n:PROPERTIES:\n:ID: a\n:END:\n\n<2027-01-05 Tue 10:00-10:30 +1w>\n<2027-01-07 Thu 10:00-10:30 +1w>\n<2027-01-08 Fri 11:00 +1w>\nText\n<2027-01-09 Sat>\n")))))
 

@@ -576,8 +576,8 @@ Org task 2
             ":END:\n"
             "<2015-01-01 Thu 19:00-20:00>\n")
     (goto-char (point-min))
-    (org-caldav--replace-bare-timestamps
-     "" '("<2015-01-02 Fri 19:00-20:00>"))
+    (org-caldav--replace-timestamps
+     (point-marker) '("<2015-01-02 Fri 19:00-20:00>") t)
     (should (string-match-p
              ":END:\n\n<2015-01-02 Fri 19:00-20:00>\n"
              (buffer-string)))))

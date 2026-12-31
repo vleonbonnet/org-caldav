@@ -2270,16 +2270,16 @@ which can only be synced to calendar. Ignoring." uid))
                   ;; Sync timestamp; also sets timesync to 'orgsexp
                   ;; if unable to sync due to s-expression
                   (progn
-                    (org-narrow-to-subtree)
-                    (goto-char (point-min))
-		    (setq timesync
-                          (if (search-forward "<%%(" nil t)
-                              'orgsexp
-                            (org-caldav--replace-bare-timestamps
-                             (if org-adapt-indentation "  " "")
-                             (funcall timestamps
-                                      (not (org-entry-get nil "ICAL_EVENT"))))
-                            t))
+                    (save-restriction
+		      (org-narrow-to-subtree)
+		      (goto-char (point-min))
+		      (setq timesync
+			    (if (search-forward "<%%(" nil t)
+				'orgsexp
+			      (let ((own (not (org-entry-get nil "ICAL_EVENT"))))
+				(org-caldav--replace-timestamps
+				 .marker (funcall timestamps own) t own))
+			      t)))
                     (widen))
                 ;; Sync scheduled
                 (when .start-d
@@ -2789,26 +2789,35 @@ To be removed when org dependency reaches >=9.6."
       (org-show-subtree))))
 
 (defun org-caldav-change-heading (newheading)
-  "Change heading from Org item under point to NEWHEADING."
+  "Change heading from Org item under point to NEWHEADING.
+Timestamps in the heading stay, before the title if they come first."
   (org-narrow-to-subtree)
   (goto-char (point-min))
   (org-caldav--org-show-subtree)
   (when (and (re-search-forward org-complex-heading-regexp nil t)
 	     (match-string 4))
-    (let ((start (match-beginning 4))
-	  (end (match-end 4)))
-      ;; Check if a timestring is in the heading
-      (goto-char start)
-      (save-excursion
-	(when (re-search-forward org-ts-regexp-both end t)
-	  ;; Check if timestring is at the beginning or end of heading
-	  (if (< (- end (match-end 0))
-		 (- (match-beginning 0) start))
-	      (setq end (1- (match-beginning 0)))
-	    (setq start (1+ (match-end 0))))))
-      (delete-region start end)
-      (goto-char start)
-      (insert newheading)))
+    (let* ((start (match-beginning 4))
+	   (end (match-end 4))
+	   (old (match-string-no-properties 4))
+	   (dates (let ((pos 0) dates)
+		    (while (string-match org-tsr-regexp-both old pos)
+		      (push (match-string 0 old) dates)
+		      (setq pos (match-end 0)))
+		    (nreverse dates)))
+	   ;; Org exports them as a part of the title.
+	   (title (lambda (text)
+		    (if dates
+			(string-join (split-string text org-tsr-regexp-both t "[ \t]+") " ")
+		      text)))
+	   (new (funcall title newheading)))
+      (unless (equal new (funcall title old))
+	(delete-region start end)
+	(goto-char start)
+	(insert (string-join
+		 (remove "" (if (string-match-p (concat "\\`" org-tsr-regexp-both) old)
+				`(,@dates ,new)
+			      `(,new ,@dates)))
+		 " ")))))
   (widen))
 
 (defun org-caldav-change-location (newlocation)
@@ -3835,6 +3844,10 @@ end needs one timestamp with a repeater."
 	(push instance timestamps)))
     (cons timestamps repeaters)))
 
+(defun org-caldav--inactive (timestamp)
+  "Return TIMESTAMP as an inactive one, which the agenda does not show."
+  (subst-char-in-string ?< ?\[ (subst-char-in-string ?> ?\] timestamp)))
+
 (defun org-caldav--event-timestamps (event &optional exceptions exdates own)
   "Return the Org timestamps of EVENT as a list of strings.
 EXCEPTIONS are its moved instances, and EXDATES the dates of the canceled
@@ -3939,33 +3952,49 @@ it repeats, so only EXCEPTIONS and EXDATES count."
 		 .start-d .start-t .end-d .end-t .e-type
 		 (and repeaters rule)))))))
 
-(defun org-caldav--replace-bare-timestamps (indent timestamps)
-  "Replace the contiguous bare-timestamp block at point with TIMESTAMPS.
-INDENT is the indentation string prepended to each timestamp line.
-TIMESTAMPS is a list of org timestamp strings (without trailing newline).
+(defun org-caldav--timestamp-lines (regexp)
+  "Return where the lines from point on have only timestamps like REGEXP.
+The value is (BEG . END) without the space around them, or nil."
+  (let ((line (format "[ \t]*\\(%s\\(?:--?-?%s\\)?\\)[ \t]*$" regexp regexp))
+	beg end)
+    (save-excursion
+      (while (and (not (eobp)) (looking-at line))
+	(setq beg (or beg (match-beginning 1))
+	      end (match-end 1))
+	(forward-line)))
+    (when beg
+      (cons beg end))))
 
-Caller must have narrowed to the entry's subtree and positioned
-point at the heading.  This function moves to the end of the
-heading's meta-data, deletes the contiguous block of lines that
-look like bare active timestamps, and inserts TIMESTAMPS in its
-place.  Non-timestamp content (meeting links, descriptions, child
-headings) is preserved.
+(defun org-caldav--timestamps-place (&optional own)
+  "Return where the entry at point has the timestamps of its event.
+The value is (BEG . END), or nil.  The import writes them on lines of their
+own, between the drawers of the entry and its text.
 
-This is more reliable than scanning the whole subtree for
-timestamp-shaped lines, which can accidentally match dates that
-appear inside summary text or fail to remove stale lines if the
-caller's intent is to fully replace the block."
-  (goto-char (point-min))
-  (org-end-of-meta-data t)
-  (let ((block-start (point))
-        (regexp (concat "^" (regexp-quote indent)
-                        org-tsr-regexp "\\s-*$")))
-    (while (and (not (eobp)) (looking-at regexp))
-      (forward-line 1))
-    (delete-region block-start (point)))
-  (dolist (ts timestamps)
-    (insert indent ts "\n"))
-  (org-caldav--ensure-blank-line-before-timestamp))
+If OWN is non-nil, the entry comes from Org.  The first active timestamp
+in its heading or its text then counts too."
+  (save-excursion
+    (let* ((beg (progn (org-back-to-heading t) (point)))
+	   (end (org-entry-end-position))
+	   (text (progn (org-end-of-meta-data t) (point)))
+	   (first-active
+	    (lambda (from to)
+	      (goto-char from)
+	      (catch 'found
+		(while (re-search-forward org-tsr-regexp to t)
+		  (let ((place (cons (match-beginning 0) (match-end 0))))
+		    ;; It is none in some places, such as source code.
+		    (when (save-excursion
+			    (goto-char (1+ (car place)))
+			    (save-match-data (org-at-timestamp-p)))
+		      (goto-char (car place))
+		      (beginning-of-line)
+		      (throw 'found (or (org-caldav--timestamp-lines org-ts-regexp)
+					place)))))))))
+      (or (progn (goto-char text)
+		 (org-caldav--timestamp-lines org-ts-regexp))
+	  (when own
+	    (or (funcall first-active beg (progn (goto-char beg) (line-end-position)))
+		(funcall first-active text end)))))))
 
 (defconst org-caldav--timestamps-version 3
   "Number that grows when `org-caldav--event-timestamps' gives other results.
@@ -4114,40 +4143,71 @@ The values are as in `org-caldav--response-timestamps'."
   "Return those of UIDS that the hash table TIMESTAMPS does not have."
   (seq-filter (lambda (uid) (eq 'missing (gethash uid timestamps 'missing))) uids))
 
-(defun org-caldav--replace-timestamps (marker timestamps)
+(defun org-caldav--replace-timestamps (marker timestamps &optional all own)
   "Give the entry at MARKER the TIMESTAMPS, if it has others.
 Return non-nil if this changed the entry.  Nothing else in it changes.
-An entry whose text does not begin with a timestamp stays as it is."
+OWN is as in `org-caldav--timestamps-place'.
+
+An entry without timestamps in that place stays as it is.  But if ALL is
+non-nil, because its event changed, it gets them at the start of its text."
   (org-with-point-at marker
-    (let ((regexp (concat "\\([ \t]*\\)" org-tsr-regexp "[ \t]*$"))
-	  changed)
+    (let (changed place)
       (when (string-match "\\`[A-Z]+: " (or (car timestamps) ""))
-	(let ((planning (concat (match-string 0 (car timestamps)) org-tsr-regexp)))
+	(let* ((keyword (match-string 0 (car timestamps)))
+	       (first (pop timestamps)))
 	  (forward-line)
-	  (when (and (looking-at-p org-planning-line-re)
-		     (re-search-forward planning (line-end-position) t)
-		     (not (equal (match-string 0) (car timestamps))))
-	    (replace-match (car timestamps) t t)
-	    (setq changed t))
-	  (setq timestamps (cdr timestamps))))
-      (goto-char marker)
-      (org-end-of-meta-data t)
-      (when (and timestamps (looking-at regexp))
-	(let ((beg (point))
-	      (indent (match-string 1)))
-	  (while (and (not (eobp)) (looking-at regexp))
-	    (forward-line))
-	  (let* ((end (point-marker))
-		 (old (buffer-substring-no-properties beg end)))
-	    (unless (equal timestamps (split-string old "\n" t "[ \t]+"))
-	      ;; Before the old ones, so that markers at the next heading stay.
-	      (goto-char beg)
-	      (insert (mapconcat (lambda (timestamp) (concat indent timestamp))
-				 timestamps "\n")
-		      (if (string-suffix-p "\n" old) "\n" ""))
-	      (delete-region (point) end)
-	      (setq changed t)))))
+	  (cond
+	   ((not (and (looking-at-p org-planning-line-re)
+		      (re-search-forward (concat keyword org-tsr-regexp)
+					 (line-end-position) t)))
+	    (when all
+	      (push (string-remove-prefix keyword first) timestamps)))
+	   ((not (equal (match-string 0) first))
+	    (replace-match first t t)
+	    (setq changed t)))
+	  (goto-char marker)))
+      (setq place (org-caldav--timestamps-place (and timestamps own)))
+      (cond
+       ((null place)
+	(when (and timestamps all)
+	  (org-caldav--insert-timestamps timestamps)
+	  (setq changed t)))
+       ((null timestamps)
+	;; The planning line has the only one.
+	(when all
+	  (delete-region (progn (goto-char (car place)) (line-beginning-position))
+			 (progn (goto-char (cdr place)) (forward-line) (point)))
+	  (setq changed t)))
+       ((equal timestamps
+	       (split-string (buffer-substring-no-properties (car place) (cdr place))
+			     "\n" t "[ \t]+")))
+       (t
+	(goto-char (car place))
+	(let* ((indent (buffer-substring (line-beginning-position) (point)))
+	       (alone (and (string-blank-p indent)
+			   (save-excursion
+			     (goto-char (cdr place))
+			     (looking-at-p "[ \t]*$"))))
+	       (old (delete-and-extract-region (car place) (cdr place))))
+	  (if (or alone (null (cdr timestamps)))
+	      (insert (string-join timestamps (concat "\n" indent)))
+	    ;; A heading or a sentence has no place for several.
+	    (insert (org-caldav--inactive old))
+	    (org-caldav--insert-timestamps timestamps)))
+	(setq changed t)))
+      (when all
+	(org-caldav--ensure-blank-line-before-timestamp))
       changed)))
+
+(defun org-caldav--insert-timestamps (timestamps)
+  "Insert TIMESTAMPS at the start of the text of the entry at point."
+  (org-back-to-heading t)
+  (org-end-of-meta-data t)
+  ;; Before the end of the last line, so that markers at the next heading stay.
+  (when (bolp)
+    (backward-char))
+  (dolist (timestamp timestamps)
+    (insert "\n" (if org-adapt-indentation "  " "") timestamp)))
 
 (defun org-caldav--correct-timestamps (event timestamps)
   "Give the entry of EVENT in Org the TIMESTAMPS, if it has others."

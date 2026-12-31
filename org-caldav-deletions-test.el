@@ -911,6 +911,142 @@ CHILD is the UID of the new series.  There are other events as well."
         (should (equal (mapcar (lambda (uid) (and (org-caldav-test-event uid) t)) '("one" "two" "three"))
                        (list (not (eq with 'active)) t (not (eq with 'inactive)))))))))
 
+(defmacro org-caldav-deletions-test-dates (&rest body)
+  "Run BODY twice, for syncs in both places, that change dates in Org.
+There are three events with entries from Org, and the time zone is UTC."
+  (declare (indent 0) (debug t))
+  `(let ((zone (getenv "TZ"))
+         (org-caldav-sync-changes-to-org 'title-and-timestamp))
+     (unwind-protect
+         (progn
+           (setenv "TZ" "UTC0")
+           (org-caldav-deletions-test-both (org-caldav-deletions-test-meetings 3)
+             (setq org-caldav-sync-changes-to-org 'title-and-timestamp)
+             (sync #'org-caldav-sync)
+             ,@body))
+       (setenv "TZ" zone))))
+
+(defun org-caldav-deletions-test-entries (inbox)
+  "Return the text of each entry with an ID like x1 in the buffer INBOX.
+Leave out the blank line that the import inserts after the drawer."
+  (org-caldav-test-text inbox)
+  (with-current-buffer inbox
+    (delq nil (org-map-entries
+               (lambda ()
+                 (when (string-prefix-p "x" (org-entry-get nil "ID"))
+                   (string-replace
+                    ":END:\n\n" ":END:\n"
+                    (buffer-substring-no-properties
+                     (org-entry-beginning-position) (org-entry-end-position)))))))))
+
+(defun org-caldav-deletions-test-insert (inbox entries)
+  "Add ENTRIES, whose timestamp is @, to the buffer INBOX, with IDs like x1.
+Return a function from a timestamp to the text of the entries with it."
+  (let* ((number 0)
+         (entries (mapcar (lambda (entry)
+                            (replace-regexp-in-string
+                             "\\`.*\n" (format "\\&:PROPERTIES:\n:ID: x%d\n:END:\n" (cl-incf number))
+                             entry))
+                          entries))
+         (with (lambda (timestamp)
+                 (mapcar (lambda (entry) (string-replace "@" timestamp entry)) entries))))
+    (with-current-buffer inbox
+      (goto-char (point-max))
+      (apply #'insert (funcall with "<2030-01-01 Tue 10:00-11:00>"))
+      (save-buffer))
+    with))
+
+(ert-deftest org-caldav-deletions-own-places ()
+  "A timestamp that the user wrote elsewhere changes there."
+  (org-caldav-deletions-test-dates
+    (let* ((uids '("x1" "x2" "x3" "x4" "x5" "x6"))
+           (with (org-caldav-deletions-test-insert
+                  inbox '("* Meeting @\nText\n" "* @ Meeting\n" "* Meeting\nCall at @ or later\n"
+                          ;; On a line of its own, but not the first one.
+                          "* Meeting\n[2029-12-31 Mon]\n@\nText\n" "* Meeting\nText\n\n  @\n  More\n"
+                          "* Meeting\n#+begin_src text\n<2029-12-31 Mon>\n#+end_src\n@\n"))))
+      (setq org-caldav-max-deletions 0)
+      (sync #'org-caldav-sync)
+      (cl-flet ((put (from to)
+                  (dolist (uid uids)
+                    (org-caldav-test-put uid (string-replace from to (org-caldav-test-event uid))))
+                  (should-not (car (sync #'org-caldav-sync)))
+                  (should (equal (org-caldav-sync-summary) "org-caldav sync: 6 imported."))
+                  (let ((entries (org-caldav-deletions-test-entries inbox)))
+                    (cl-incf org-caldav-test-ctag)
+                    (pcase-let ((`(,warnings . ,requests) (sync #'org-caldav-sync)))
+                      (should-not warnings)
+                      (should-not (member "PUT" requests)))
+                    (should (equal entries (org-caldav-deletions-test-entries inbox)))
+                    entries)))
+        (should (equal (put "20300101" "20300102") (funcall with "<2030-01-02 Wed 10:00-11:00>")))
+        (let* ((first "<2030-01-02 Wed 10:00-11:00>")
+               (second "<2030-01-09 Wed 10:00-11:00>")
+               (entries (put "SUMMARY:" "RRULE:FREQ=WEEKLY;COUNT=2\r\nSUMMARY:")))
+          ;; Two of them do not fit into a heading or a sentence.
+          (should (equal (seq-take entries 3)
+                         (mapcar (lambda (entry)
+                                   (string-replace
+                                    ":END:\n" (concat ":END:\n" first "\n" second "\n") entry))
+                                 (seq-take (funcall with "[2030-01-02 Wed 10:00-11:00]") 3))))
+          (should (equal (seq-drop entries 3)
+                         (seq-drop (cl-mapcar
+                                    (lambda (entry indent)
+                                      (string-replace first (concat first "\n" indent second) entry))
+                                    (funcall with first) '("" "" "" "" "  " ""))
+                                   3)))
+          (dolist (entry (put "COUNT=2" "COUNT=1"))
+            (should (= 1 (org-caldav-test-count entry first)))
+            (should-not (string-search second entry))))))))
+
+(ert-deftest org-caldav-deletions-new-title ()
+  "A timestamp in a heading is no part of the title, which Org exports with it."
+  (org-caldav-deletions-test-dates
+    (org-caldav-deletions-test-insert
+     inbox '("* Meeting @\n" "* @ Meeting\n" "* TODO-free @ Bob :work:\n" "* @\n" "* @ [2029-12-31 Mon]Meeting\n"))
+    (setq org-caldav-sync-changes-to-org 'title-only)
+    (sync #'org-caldav-sync)
+    (cl-flet ((headings ()
+                ;; Org aligns the tags.
+                (mapcar (lambda (entry) (string-join (split-string (car (split-string entry "\n"))) " "))
+                        (org-caldav-deletions-test-entries inbox))))
+      (let ((before (headings)))
+        (dolist (uid '("x1" "x2" "x3" "x4" "x5"))
+          (org-caldav-test-put
+           uid (string-replace "SEQUENCE:" "LOCATION:Here\r\nSEQUENCE:" (org-caldav-test-event uid))))
+        (sync #'org-caldav-sync)
+        (should (equal (org-caldav-sync-summary) "org-caldav sync: 5 imported."))
+        (should (equal before (headings))))
+      (dolist (uid '("x1" "x2" "x3" "x4" "x5"))
+        (org-caldav-test-put
+         uid (replace-regexp-in-string "^SUMMARY:.*" "SUMMARY:Lunch\r" (org-caldav-test-event uid))))
+      (sync #'org-caldav-sync)
+      (let ((date "<2030-01-01 Tue 10:00-11:00>"))
+        (should (equal (headings)
+                       (list (format "* Lunch %s" date) (format "* %s Lunch" date)
+                             (format "* Lunch %s :work:" date) (format "* %s Lunch" date)
+                             (format "* %s [2029-12-31 Mon] Lunch" date))))))))
+
+(ert-deftest org-caldav-deletions-title ()
+  "The title of an event can ask for a keyword before its first timestamp."
+  (org-caldav-deletions-test-dates
+    (cl-flet ((put (day count)
+                (org-caldav-test-put
+                 "a1" (string-replace
+                       "20300101" (format "203001%02d" day)
+                       (org-caldav-test-ics "a1" "S: Event a1" (format "RRULE:FREQ=WEEKLY;COUNT=%d\r\n" count))))
+                (sync #'org-caldav-sync)
+                (let ((text (org-caldav-test-text inbox)))
+                  (string-match "^\\* S: Event a1\n" text)
+                  (with-temp-buffer
+                    (insert (substring text (match-end 0)))
+                    (goto-char (point-min))
+                    (flush-lines "^:\\|^$")
+                    (buffer-string)))))
+      (should (equal (put 1 1) "SCHEDULED: <2030-01-01 Tue 10:00-11:00>\n"))
+      (should (equal (put 8 2) "SCHEDULED: <2030-01-08 Tue 10:00-11:00>\n<2030-01-15 Tue 10:00-11:00>\n"))
+      (should (equal (put 2 1) "SCHEDULED: <2030-01-02 Wed 10:00-11:00>\n")))))
+
 ;;; Several calendars
 
 (defun org-caldav-deletions-test-move (place calendars notes)

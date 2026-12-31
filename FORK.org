@@ -90,6 +90,14 @@ An imported event gets the properties =ORGANIZER=, =REQ_PARTICIPANTS=, =OPT_PART
 - A moved instance has a timestamp with its new date.  This also holds if the rule of the event does not have its old date, as after a change of the rule.
 - If you are invited to some instances of a series, and not to the series, the entry has a timestamp for each of them.
 
+** Entries that you wrote
+
+If an event changes in the calendar, its new timestamp takes the place of the old one.  This is the first active timestamp in the text or in the heading, also in the middle of a sentence.  A heading or a sentence has no place for several timestamps.  The old one then becomes inactive, and the new ones are at the start of the text.
+
+If the title of the event asks for =SCHEDULED:= or =DEADLINE:=, the first timestamp is in the planning line of the entry.
+
+With ~org-caldav-sync-changes-to-org~ set to =all=, a change makes the entry an imported one instead.  With =title-only=, its timestamps stay as they are.
+
 ** Hours of an instance
 
 An instance starts at the same hour as the event in the time zone of the event, and lasts as long.  Its local hours can move, because clocks do not change on the same day everywhere.  A meeting at 16:00 in London is at 08:00 in Los Angeles, and at 09:00 for two or three weeks in March and one in autumn.
