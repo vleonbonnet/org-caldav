@@ -400,5 +400,48 @@ In BODY, the function `sync' runs the command it is given, and returns
                          '("a@x" "m1" "m2" "m4")
                        '("m4")))))))
 
+;;; Changes to an event without an entry
+
+(ert-deftest org-caldav-deletions-changed-and-gone ()
+  "A change to an event whose entry is gone is no error, and brings nothing back."
+  (org-caldav-test-with-calendar ""
+    (let ((org-caldav-sync-direction 'cal->org))
+      (org-caldav-deletions-test-put "a@x" "First")
+      (org-caldav-deletions-test-put "b@x" "Second")
+      (org-caldav-test-sync)
+      (with-current-buffer inbox
+        (goto-char (point-min))
+        (re-search-forward "^\\* First")
+        (delete-region (org-entry-beginning-position) (org-entry-end-position)))
+      (org-caldav-deletions-test-put "a@x" "First moved")
+      (org-caldav-deletions-test-put "b@x" "Second moved")
+      (dotimes (_ 2)
+        (org-caldav-test-sync)
+        (should-not (seq-find (lambda (result) (eq (nth 3 result) 'error:cal->org))
+                              org-caldav-sync-result))
+        (should (equal (org-caldav-deletions-test-headings inbox) '("Second moved")))
+        (should (org-caldav-test-event "a@x"))))))
+
+(ert-deftest org-caldav-deletions-changed-and-not-found ()
+  "A change to an entry that Org does not find is imported once it does."
+  (org-caldav-test-with-calendar ""
+    (let ((org-caldav-verify-org-deletions t))
+      (org-caldav-deletions-test-put "a@x" "First")
+      (org-caldav-test-sync)
+      (let ((text (org-caldav-test-text inbox)))
+        (with-current-buffer inbox
+          (goto-char (point-min))
+          (search-forward "* First\n")
+          (insert "A note\n"))
+        (org-caldav-deletions-test-put "a@x" "Moved")
+        (org-caldav-test-sync)
+        (should (member '("cal" "a@x" changed-in-cal error:cal->org) org-caldav-sync-result))
+        (should (org-caldav-test-event "a@x"))
+        (with-current-buffer inbox
+          (erase-buffer)
+          (insert text)))
+      (org-caldav-test-sync)
+      (should (string-match-p "^\\* Moved" (org-caldav-test-text inbox))))))
+
 (provide 'org-caldav-deletions-test)
 ;;; org-caldav-deletions-test.el ends here

@@ -1202,10 +1202,15 @@ Are you really sure? ")))
 	(org-caldav-event-set-status dbentry 'changed-in-org))
        ((not (string= (cdr cur) (org-caldav-event-etag dbentry)))
 	;; Event's etag changed.
-	(org-caldav-debug-print 1
-	 (format "Cal UID %s: Changed" (car cur)))
-	(org-caldav-event-set-status dbentry 'changed-in-cal)
-	(org-caldav-event-set-etag dbentry (cdr cur)))
+	(org-caldav-event-set-etag dbentry (cdr cur))
+	(if (org-caldav--entry-gone-p (car cur))
+	    (progn
+	      (org-caldav-debug-print 1
+	       (format "Cal UID %s: Changed, but deleted in Org" (car cur)))
+	      (org-caldav-event-set-status dbentry 'deleted-in-org))
+	  (org-caldav-debug-print 1
+	   (format "Cal UID %s: Changed" (car cur)))
+	  (org-caldav-event-set-status dbentry 'changed-in-cal)))
        ((null (org-caldav-event-status dbentry))
 	;; Event was deleted in Org
 	(org-caldav-debug-print 1
@@ -1412,6 +1417,13 @@ drawer that is not right below its heading."
 		    (goto-char (point-min))
 		    (re-search-forward regexp nil t)))))
 	     (org-caldav--org-files))))
+
+(defun org-caldav--entry-gone-p (uid)
+  "Return non-nil if the event UID has no entry in Org anymore.
+An entry that is there but that Org does not find is not gone."
+  (not (or (string-prefix-p "orgsexp-" uid) ; Never has an ID in Org.
+	   (org-id-find uid)
+	   (org-caldav--id-in-files-p uid))))
 
 (defun org-caldav--entries ()
   "Return the value of `org-caldav--read-entries' for the current sync."
