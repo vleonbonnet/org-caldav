@@ -233,6 +233,16 @@ Each is a date with an hour.  The last of TIMESTAMPS repeats each week."
                     "DTSTART;TZID=America/Los_Angeles:20270601T080000 DTEND;TZID=America/Los_Angeles:20270601T090000 RRULE:FREQ=WEEKLY;COUNT=3 EXDATE;TZID=America/Los_Angeles:20270615T080000")
                    '("2027-06-01 Tue 16:00-17:00" "2027-06-08 Tue 16:00-17:00")))))
 
+(ert-deftest org-caldav-timestamps-canceled-instances ()
+  "Each canceled instance goes, on lines of their own or on the same one."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (dolist (canceled '("EXDATE;TZID=America/Los_Angeles:20270308T080000 EXDATE;TZID=America/Los_Angeles:20270315T080000"
+                        "EXDATE;TZID=America/Los_Angeles:20270308T080000,20270315T080000"))
+      (should (equal (org-caldav-timestamps-test-import
+                      (concat "DTSTART;TZID=America/Los_Angeles:20270301T080000 DURATION:PT30M RRULE:FREQ=WEEKLY;COUNT=4 "
+                              canceled))
+                     '("2027-03-01 Mon 08:00-08:30" "2027-03-22 Mon 08:00-08:30"))))))
+
 (ert-deftest org-caldav-timestamps-until ()
   "The time at which a series ends is one of the event's time zone."
   (org-caldav-timestamps-test-in 'los-angeles

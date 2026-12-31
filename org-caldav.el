@@ -3714,11 +3714,12 @@ When there are no exceptions or exdates those keys are nil."
           (plist-get (org-caldav--event-date-plist master-element 'DTSTART zone-map)
                      'zone))
     ;; Extract EXDATE from master (may be comma-separated or multiple props).
-    (pcase-let ((`(,_ ,params ,value) (assq 'EXDATE (nth 2 master-element))))
-      (dolist (date (split-string (or value "") "," t "[ \t]+"))
-        (push (org-caldav-ical-date-in-zone
-               date (org-caldav-ical-zone params zone-map) master-zone)
-              exdates)))
+    (pcase-dolist (`(,name ,params ,value) (nth 2 master-element))
+      (when (eq name 'EXDATE)
+        (dolist (date (split-string value "," t "[ \t]+"))
+          (push (org-caldav-ical-date-in-zone
+                 date (org-caldav-ical-zone params zone-map) master-zone)
+                exdates))))
     (let ((master-alist
            (when master-element
              (org-caldav-convert-event-or-todo--from-element
