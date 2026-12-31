@@ -144,3 +144,9 @@ A request without an answer ends the sync after ~org-caldav-request-timeout~ sec
 * Emacs 31
 
 Emacs 31 has a new iCalendar parser.  =org-caldav-ical.el= uses it when it is there, and the functions of =icalendar.el= otherwise.
+
+* Tests
+
+Each =org-caldav-NAME-test.el= file runs in a batch Emacs and needs no server of yours.  =org-caldav-zone-test.el= also loads the tests of the timestamps, the deletions and the background sync.
+
+=org-caldav-tests.el= comes from upstream.  It deletes every event of the calendars =test1= and =test2= at ~org-caldav-url~, so use a throwaway server.
