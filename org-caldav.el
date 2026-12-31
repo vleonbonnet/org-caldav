@@ -232,6 +232,19 @@ never = Never delete calendar entries"
           (const :tag "Never delete calendar entries" never)
           (const :tag "Always delete without asking" always)))
 
+(defcustom org-caldav-max-deletions nil
+  "Number of events that a sync may delete on each side, or nil for no limit.
+An incomplete answer of the server, or an Org file that is not what it
+should be, makes events look deleted that are not.  With a limit, a
+sync that would delete more events from the calendar, or more entries
+from Org, shows a warning and ends with an error before it changes
+either side.  It does so again until the events are back, or until
+\\[org-caldav-sync-allow-deletions] allows it to delete them.
+
+The limit applies to each calendar of `org-caldav-calendars', and also
+to deletions that you would be asked about."
+  :type '(choice (const :tag "No limit" nil) natnum))
+
 (defcustom org-caldav-skip-conditions nil
   "Conditions for skipping entries during icalendar export.
 This must be a list of conditions, which are described in the
@@ -466,6 +479,9 @@ This is a plist with these keys:
 
 (defvar org-caldav--entries nil
   "During a sync, the value of `org-caldav--read-entries'.")
+
+(defvar org-caldav--allow-deletions nil
+  "Non-nil during a sync without the limit of `org-caldav-max-deletions'.")
 
 (defvar org-caldav--kept-entries nil
   "UIDs of the events whose entry was kept because it has children.
@@ -1347,6 +1363,7 @@ Are you sure you want to sync? "
 	     (org-caldav-sync-do-org->cal)
 	     (not (buffer-live-p org-caldav-ics-buffer)))
     (setq org-caldav-ics-buffer (org-caldav-generate-ics)))
+  (org-caldav--check-deletions resume)
   (when (org-caldav-sync-do-org->cal)
     (org-caldav-update-events-in-cal
      (and (buffer-live-p org-caldav-ics-buffer) org-caldav-ics-buffer)))
@@ -1447,12 +1464,25 @@ Its messages go to the debug buffer."
   "Sync Org with calendar.
 See `org-caldav-background' for a sync that leaves Emacs usable."
   (interactive)
+  (org-caldav--sync (called-interactively-p 'any)))
+
+;;;###autoload
+(defun org-caldav-sync-allow-deletions ()
+  "Sync Org with calendar once without the limit on deletions.
+See `org-caldav-max-deletions'."
+  (interactive)
+  (org-caldav--sync t '((org-caldav--allow-deletions t))))
+
+(defun org-caldav--sync (interactive &optional bindings)
+  "Sync in the background or in the foreground.
+INTERACTIVE and BINDINGS are as for `org-caldav-background-sync'."
   ;; A sync aborted in the foreground can only be resumed there.
   (if (and org-caldav-background
 	   (not org-caldav-event-list)
 	   (not (org-caldav-use-oauth2)))
-      (org-caldav-background-sync (called-interactively-p 'any))
-    (org-caldav--sync-in-foreground)))
+      (org-caldav-background-sync interactive bindings)
+    (cl-progv (mapcar #'car bindings) (mapcar #'cadr bindings)
+      (org-caldav--sync-in-foreground))))
 
 (defun org-caldav--sync-in-foreground ()
   "Sync Org with calendar, and wait until it is done."
@@ -2152,13 +2182,72 @@ which can only be synced to calendar. Ignoring." uid))
       (and (outline-next-heading)
 	   (> (org-current-level) level)))))
 
+(defun org-caldav--entries-to-delete ()
+  "Return the events deleted in the calendar whose entry in Org can go too."
+  (seq-filter (lambda (event)
+		(when-let* ((marker (org-id-find (car event) t)))
+		  (prog1 (not (org-caldav--has-children-p marker))
+		    (set-marker marker nil))))
+	      (org-caldav-filter-events 'deleted-in-cal)))
+
+(defun org-caldav--event-names (events)
+  "Return the titles of the first five of EVENTS as text."
+  ;; A background sync that lacks one event asks for all in this list.
+  (let ((org-caldav-event-list (seq-take events 5)))
+    (concat
+     (mapconcat
+      (lambda (event)
+	(let ((marker (org-id-find (car event) t)))
+	  (or (when marker
+		(prog1 (org-string-nw-p (org-entry-get marker "ITEM"))
+		  (set-marker marker nil)))
+	      (org-string-nw-p
+	       (ignore-errors
+		 (org-caldav-get-calendar-summary-from-uid (car event))))
+	      "(unknown event)")))
+      org-caldav-event-list ", ")
+     (when (> (length events) 5) ", ..."))))
+
+(defun org-caldav--deletion-warning (events place)
+  "Return a warning if deleting EVENTS from PLACE is too much, else nil."
+  (when (and org-caldav-max-deletions
+	     (not org-caldav--allow-deletions)
+	     (> (length events) org-caldav-max-deletions))
+    (format "Refusing to delete %d events from %s: %s.  If they should go, use \
+`M-x org-caldav-sync-allow-deletions'."
+	    (length events) place (org-caldav--event-names events))))
+
+(defun org-caldav--check-deletions (resume)
+  "Signal an error if this sync would delete too much on either side.
+Unless RESUME is non-nil, it has not changed any event yet."
+  (when-let* ((warnings
+	       (delq nil
+		     (list
+		      (unless (or (not (org-caldav-sync-do-org->cal))
+				  (eq org-caldav-delete-calendar-entries 'never))
+			(org-caldav--deletion-warning
+			 (org-caldav-filter-events 'deleted-in-org)
+			 "the calendar"))
+		      (unless (or (not (org-caldav-sync-do-cal->org))
+				  (eq org-caldav-delete-org-entries 'never))
+			(org-caldav--deletion-warning
+			 (org-caldav--entries-to-delete) "Org"))))))
+    ;; Resuming would refuse the same events, even once they are back.
+    (unless resume
+      (setq org-caldav-event-list nil))
+    (dolist (warning warnings)
+      (display-warning 'org-caldav warning :warning))
+    (error "%s" (string-join warnings "\n"))))
+
 (defun org-caldav--keep-entries (requested)
-  "Keep the entries with children of events deleted in the calendar.
-Without their parent, the children would belong to the entry before it.
+  "Keep the entries of events deleted in the calendar that must stay.
+These are the entries with children, which would otherwise belong to
+the entry before it, and all of them if they are too many.
 
 REQUESTED are the events that this sync asked the server for.  If the
 server listed one of them but did not have it, the next sync asks for
-it again.  The others are ignored from now on."
+it again.  An entry with children whose event is not listed anymore is
+ignored from now on."
   (let (names)
     (dolist (cur (org-caldav-filter-events 'deleted-in-cal))
       (let* ((uid (car cur))
@@ -2181,7 +2270,14 @@ Keeping it." uid))
        (format "These events are gone from the calendar, but their Org entries \
 have children:\n%s\nDelete the entries yourself if you do not need them."
 	       (string-join (nreverse names) "\n"))
-       :warning))))
+       :warning)))
+  ;; `org-caldav--check-deletions' could not know of the requested ones.
+  (let* ((events (org-caldav--entries-to-delete))
+	 (warning (org-caldav--deletion-warning events "Org")))
+    (when warning
+      (display-warning 'org-caldav warning :warning)
+      (dolist (cur events)
+	(org-caldav--import-failed cur '(error "Too many deletions"))))))
 
 (defun org-caldav-update-events-in-org ()
   "Update events in Org files."

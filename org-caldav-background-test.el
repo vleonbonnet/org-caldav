@@ -39,7 +39,7 @@ It returns nil, a status to answer with, or `silent' not to answer.")
   (let ((event (gethash uid org-caldav-test-events))
         (respond (lambda (status &optional text)
                    (let ((text (encode-coding-string (or text "") 'utf-8)))
-                     (format "HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                     (format "HTTP/1.1 %d X\r\nContent-Type: text/xml\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
                              status (length text) text)))))
     (pcase method
       ((and "PROPFIND" (guard (string-match-p "^Depth: 0" headers)))
@@ -54,7 +54,7 @@ It returns nil, a status to answer with, or `silent' not to answer.")
                           responses))
                   org-caldav-test-events)
          (funcall respond 207
-                  (concat "<?xml version='1.0'?><D:multistatus xmlns:D='DAV:'><D:response><D:href>/cal/</D:href></D:response>"
+                  (concat "<?xml version='1.0'?><D:multistatus xmlns:D='DAV:'><D:response><D:href>/cal/</D:href><D:propstat><D:status>HTTP/1.1 200 OK</D:status><D:prop><D:getetag>\"0\"</D:getetag></D:prop></D:propstat></D:response>"
                           (apply #'concat responses) "</D:multistatus>"))))
       ("GET" (if event (funcall respond 200 (cdr event)) (funcall respond 404)))
       ("PUT" (org-caldav-test-put uid (decode-coding-string body 'utf-8))

@@ -106,14 +106,16 @@ Each value is a plist with these keys:
 (defun org-caldav-background-sync (&optional interactive bindings)
   "Sync Org with calendar while Emacs stays usable.
 INTERACTIVE is non-nil if the user waits for the result.  BINDINGS is
-a list of (VARIABLE VALUE), as in `let', in effect during the sync."
+a list of (VARIABLE VALUE), as in `let', in effect during the sync.  If
+there are any, a sync in progress ends, and this one replaces it."
   (interactive "p")
   (when (org-caldav-use-oauth2)
     (user-error "A calendar with OAuth2 can only be synced in the foreground"))
   (when (and org-caldav-background--run
-             (null (org-caldav-background--processes org-caldav-background--run))
-             (null (org-caldav-background--timers org-caldav-background--run)))
-    ;; Nothing is left that could go on with it.
+             (or bindings
+                 ;; Nothing is left that could go on with it.
+                 (and (null (org-caldav-background--processes org-caldav-background--run))
+                      (null (org-caldav-background--timers org-caldav-background--run)))))
     (org-caldav-background--end org-caldav-background--run))
   (cond
    ((null org-caldav-background--run)
