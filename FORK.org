@@ -86,11 +86,13 @@ An imported event gets the properties =ORGANIZER=, =REQ_PARTICIPANTS=, =OPT_PART
 
 ** Canceled and moved instances
 
-- A canceled instance has no timestamp.
+- A canceled instance has no timestamp.  A server cancels it with =EXDATE=, or sends the instance with =STATUS:CANCELLED=.
 - A moved instance has a timestamp with its new date.  This also holds if the rule of the event does not have its old date, as after a change of the rule.
 - If you are invited to some instances of a series, and not to the series, the entry has a timestamp for each of them.
 
 If no instance is left, the entry stays, with the first date of the event as its only timestamp.  This timestamp is inactive, so the entry is not in the agenda.  Once an instance is back, the entry has active timestamps again.
+
+An event with =STATUS:CANCELLED= is treated in the same way.  An instance of it that was changed has its own status, and keeps its timestamp unless it is canceled too.
 
 If the entry is one that you wrote, Org does not export it anymore, but its event stays in the calendar.  To bring the event back from Org, make the timestamp active or add another one.  The next sync then exports the entry.  If you delete the entry, the sync deletes the event.
 

@@ -980,13 +980,13 @@ Return a function from a timestamp to the text of the entries with it."
                     (should (equal entries (org-caldav-deletions-test-entries inbox)))
                     entries)))
         (should (equal (put "20300101" "20300102") (funcall with "<2030-01-02 Wed 10:00-11:00>")))
-        (should (equal (put "SUMMARY:" "EXDATE:20300102T100000\r\nSUMMARY:")
+        (should (equal (put "SUMMARY:" "STATUS:CANCELLED\r\nSUMMARY:")
                        (funcall with "[2030-01-02 Wed 10:00-11:00]")))
-        (should (equal (put "EXDATE:20300102T100000" "COMMENT:Back")
+        (should (equal (put "STATUS:CANCELLED" "STATUS:CONFIRMED")
                        (funcall with "<2030-01-02 Wed 10:00-11:00>")))
         (let* ((first "<2030-01-02 Wed 10:00-11:00>")
                (second "<2030-01-09 Wed 10:00-11:00>")
-               (entries (put "COMMENT:Back" "RRULE:FREQ=WEEKLY;COUNT=2")))
+               (entries (put "STATUS:CONFIRMED" "RRULE:FREQ=WEEKLY;COUNT=2")))
           ;; Two of them do not fit into a heading or a sentence.
           (should (equal (seq-take entries 3)
                          (mapcar (lambda (entry)
@@ -1070,7 +1070,7 @@ Without LINE, it is not canceled anymore."
   (org-caldav-test-put
    uid (string-replace
         "SUMMARY:" (concat line (when line "\r\n") "SUMMARY:")
-        (replace-regexp-in-string "^EXDATE:.*\n" "" (org-caldav-test-event uid)))))
+        (replace-regexp-in-string "^\\(?:STATUS\\|EXDATE\\):.*\n" "" (org-caldav-test-event uid)))))
 
 (defun org-caldav-deletions-test-edit (inbox uid regexp text)
   "Put TEXT in place of REGEXP in the entry of UID in the buffer INBOX."
@@ -1150,7 +1150,7 @@ Without LINE, it is not canceled anymore."
            (inactive (string-replace
                       ":ID: m1\n:END:\n<2030-01-01 Tue 10:00-11:00>\n"
                       ":ID: m1\n:END:\n\n[2030-01-01 Tue 10:00-11:00]\n" active)))
-      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (org-caldav-deletions-test-cancel "m1" "STATUS:CANCELLED")
       (sync #'org-caldav-sync)
       (should (equal inactive (org-caldav-test-text inbox)))
       (let ((event (org-caldav-test-event "m1")))
@@ -1174,20 +1174,20 @@ Without LINE, it is not canceled anymore."
         (cl-incf org-caldav-test-ctag))
       (should-not org-caldav-sync-result)
       ;; The user brings it back.
-      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (org-caldav-deletions-test-cancel "m1" "STATUS:CANCELLED")
       (sync #'org-caldav-sync)
       (org-caldav-deletions-test-edit
        inbox "m1" "^\\[2030-01-01 Tue 10:00-11:00\\]" "<2030-01-01 Tue 10:00-11:00>")
       (sync #'org-caldav-sync)
-      (should-not (string-search "EXDATE" (org-caldav-test-event "m1")))
+      (should-not (string-search "CANCELLED" (org-caldav-test-event "m1")))
       ;; Or gives it a new date, and keeps the old one.
-      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (org-caldav-deletions-test-cancel "m1" "STATUS:CANCELLED")
       (sync #'org-caldav-sync)
       (org-caldav-deletions-test-edit
        inbox "m1" "11:00\\]\n" "11:00]\n<2030-02-05 Tue 10:00-11:00>\n")
       (sync #'org-caldav-sync)
       (should (string-search "DTSTART:20300205" (org-caldav-test-event "m1")))
-      (should-not (string-search "EXDATE" (org-caldav-test-event "m1")))
+      (should-not (string-search "CANCELLED" (org-caldav-test-event "m1")))
       (org-caldav-deletions-test-edit
        inbox "m1" "\\[2030-01-01 Tue 10:00-11:00\\]\n<2030-02-05" "<2030-01-01")
       (sync #'org-caldav-sync)
@@ -1198,7 +1198,7 @@ Without LINE, it is not canceled anymore."
       (sync #'org-caldav-sync)
       (should-not (org-caldav-test-event "m1"))
       ;; An entry that the user deletes takes its event along.
-      (org-caldav-deletions-test-cancel "m2" "EXDATE:20300101T100000")
+      (org-caldav-deletions-test-cancel "m2" "STATUS:CANCELLED")
       (sync #'org-caldav-sync)
       (should (org-caldav-test-event "m2"))
       (with-current-buffer inbox
@@ -1367,7 +1367,7 @@ Without LINE, it is not canceled anymore."
   (require 'ox-icalendar)
   (let ((org-icalendar-with-timestamps t))
     (org-caldav-deletions-test-dates
-      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (org-caldav-deletions-test-cancel "m1" "STATUS:CANCELLED")
       (sync #'org-caldav-sync)
       (let ((event (org-caldav-test-event "m1")))
         (org-caldav-deletions-test-edit inbox "m1" "11:00\\]\n" "11:00]\nA note\n")

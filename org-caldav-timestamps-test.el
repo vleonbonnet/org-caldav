@@ -584,7 +584,53 @@ of the first one."
       (should (equal (own '("20270105"))
                      '("[2027-01-05 Tue 09:00-10:00]")))
       (should (equal (own '("20270105" "20270112") '(FREQ "WEEKLY"))
-                     '("<2027-01-19 Tue 09:00-10:00 +1w>"))))))
+                     '("<2027-01-19 Tue 09:00-10:00 +1w>"))))
+    (should (equal (org-caldav--event-timestamps
+                    '((start-d . "5 1 2027") (end-d . "5 1 2027") (canceled . t)
+                      (rrule-props (FREQ "WEEKLY")))
+                    nil nil t)
+                   '("[2027-01-05 Tue]")))))
+
+(ert-deftest org-caldav-timestamps-status-of-instances ()
+  "A server can also cancel an instance with a status."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (let ((canceled (lambda (day &optional status)
+                      (format "RECURRENCE-ID;TZID=America/Los_Angeles:%sT090000 DTSTART;TZID=America/Los_Angeles:%sT090000 DURATION:PT30M STATUS:%s"
+                              day day (or status "CANCELLED"))))
+          (series "DTSTART;TZID=America/Los_Angeles:20270105T090000 DURATION:PT30M RRULE:FREQ=WEEKLY"))
+      (should (equal (org-caldav-timestamps-test-import
+                      (concat series ";COUNT=3") (funcall canceled "20270112"))
+                     '("2027-01-05 Tue 09:00-09:30" "2027-01-19 Tue 09:00-09:30")))
+      (should (equal (org-caldav-timestamps-test-import series (funcall canceled "20270112" "cancelled"))
+                     '("2027-01-05 Tue 09:00-09:30" "2027-01-19 Tue 09:00-09:30 +1w")))
+      (should (equal (org-caldav-timestamps-test-import
+                      (concat series ";COUNT=2") (funcall canceled "20270112" "TENTATIVE")
+                      (funcall canceled "20270105" "CONFIRMED"))
+                     '("2027-01-05 Tue 09:00-09:30" "2027-01-12 Tue 09:00-09:30")))
+      ;; All of them, in both ways.
+      (should (equal (org-caldav-timestamps-test-import
+                      (concat series ";COUNT=3 EXDATE:20270112T170000Z")
+                      (funcall canceled "20270105") (funcall canceled "20270119"))
+                     '("[2027-01-05 Tue 09:00-09:30]")))
+      ;; One that the rule does not have.
+      (should (equal (org-caldav-timestamps-test-import
+                      (concat series ";COUNT=1") (funcall canceled "20270107"))
+                     '("2027-01-05 Tue 09:00-09:30"))))))
+
+(ert-deftest org-caldav-timestamps-status-of-event ()
+  "All instances of a canceled event are canceled, except for changed ones."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (dolist (rule '("" " RRULE:FREQ=WEEKLY" " RRULE:FREQ=WEEKLY;COUNT=3" " RRULE:FREQ=HOURLY;INTERVAL=4"))
+      (let ((event (concat "DTSTART;TZID=America/Los_Angeles:20270105T090000 DURATION:PT30M" rule)))
+        (should (equal (org-caldav-timestamps-test-import (concat event " STATUS:CANCELLED"))
+                       '("[2027-01-05 Tue 09:00-09:30]")))
+        (should-not (string-search
+                     "[" (string-join (org-caldav-timestamps-test-import (concat event " STATUS:CONFIRMED")))))))
+    ;; This one has a status of its own.
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;TZID=America/Los_Angeles:20270105T090000 DURATION:PT30M RRULE:FREQ=WEEKLY;COUNT=3 STATUS:CANCELLED"
+                    "RECURRENCE-ID;TZID=America/Los_Angeles:20270112T090000 DTSTART;TZID=America/Los_Angeles:20270113T100000 DURATION:PT30M STATUS:CONFIRMED")
+                   '("2027-01-13 Wed 10:00-10:30")))))
 
 (ert-deftest org-caldav-timestamps-moved-from-elsewhere ()
   "A moved instance has its new date, also if the rule does not have the old one."
@@ -635,14 +681,21 @@ of the first one."
 (ert-deftest org-caldav-timestamps-instances-without-series ()
   "Someone invited to single instances of a series does not get the series."
   (org-caldav-timestamps-test-in 'los-angeles
-    (cl-flet ((instance (from to)
-                (format "RECURRENCE-ID;TZID=America/Los_Angeles:%sT090000 DTSTART;TZID=America/Los_Angeles:%sT090000 DURATION:PT30M"
-                        from to)))
+    (cl-flet ((instance (from to &optional extra)
+                (format "RECURRENCE-ID;TZID=America/Los_Angeles:%sT090000 DTSTART;TZID=America/Los_Angeles:%sT090000 DURATION:PT30M%s"
+                        from to (or extra ""))))
       (should (equal (org-caldav-timestamps-test-import (instance "20270105" "20270106"))
                      '("2027-01-06 Wed 09:00-09:30")))
       (should (equal (org-caldav-timestamps-test-import
                       (instance "20270112" "20270113") (instance "20270105" "20270105"))
-                     '("2027-01-05 Tue 09:00-09:30" "2027-01-13 Wed 09:00-09:30"))))))
+                     '("2027-01-05 Tue 09:00-09:30" "2027-01-13 Wed 09:00-09:30")))
+      (should (equal (org-caldav-timestamps-test-import
+                      (instance "20270105" "20270105" " STATUS:CANCELLED") (instance "20270112" "20270113"))
+                     '("2027-01-13 Wed 09:00-09:30")))
+      (should (equal (org-caldav-timestamps-test-import
+                      (instance "20270105" "20270105" " STATUS:CANCELLED")
+                      (instance "20270112" "20270113" " STATUS:CANCELLED"))
+                     '("[2027-01-05 Tue 09:00-09:30]"))))))
 
 (ert-deftest org-caldav-timestamps-scheduled-canceled ()
   "The first timestamp that is left has the keyword that the title asks for."

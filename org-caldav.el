@@ -3994,7 +3994,7 @@ it repeats, so only EXCEPTIONS and EXDATES count."
 	      (setq instances (car split)
 		    repeaters (cdr split))))))
       (setq instances
-	    (cond (.recurrence-id nil)
+	    (cond ((or .canceled .recurrence-id) nil)
 		  ;; Its instances are not days, so the changes tell nothing
 		  ;; about them.  Months and minutes have the same letter.
 		  ((and rule (null (org-caldav--rrule-interval rule)))
@@ -4673,8 +4673,13 @@ Without a main event, :master is one of the exceptions."
                  (org-caldav-ical-property master-element 'RECURRENCE-ID))
         (setf (alist-get 'recurrence-id master-alist)
               (funcall recurrence-id master-element)))
+      ;; Some servers cancel an instance in this way.
+      (dolist (exception exception-alists)
+        (when (alist-get 'canceled exception)
+          (push (alist-get 'recurrence-id exception) exdates)))
       (list :master master-alist
-            :exceptions exception-alists
+            :exceptions (seq-remove (lambda (exception) (alist-get 'canceled exception))
+                                    exception-alists)
             :exdates (nreverse exdates)))))
 
 (defun org-caldav-convert-event-or-todo--from-element (is-todo zone-map e)
@@ -4749,6 +4754,8 @@ which can be fed into `org-caldav-insert-org-event-or-todo'."
 			start-d)))
 		(end-t . ,end-t)
 		(dtend-dec . ,(and end-t dtend-dec))
+		(canceled . ,(equal "CANCELLED"
+				    (upcase (or (org-caldav-ical-property e 'STATUS) ""))))
 		(location
 		 . ,(icalendar--convert-string-for-import
 		     (or (org-caldav-ical-property e 'LOCATION) "")))
