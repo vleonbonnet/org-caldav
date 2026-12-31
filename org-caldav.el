@@ -482,11 +482,13 @@ synced calendar. Used to properly resume an interupted attempt.")
 (defvar org-caldav-event-list nil
   "The event list database.
 This is an alist with elements
-  (uid md5 etag sequence status).
+  (uid md5 etag sequence status reply inactive).
 It will be saved to disk between sessions.  The next sync finds each
 status anew, except for these two:
   ignored  The event is not synced.
-  gone     The event is not in the calendar anymore, but its entry stays.")
+  gone     The event is not in the calendar anymore, but its entry stays.
+INACTIVE is the text of the timestamps that a sync made inactive in the
+entry, because the event is gone or has no instance left.")
 
 (defvar org-caldav-sync-result nil
   "Result from last synchronization.
@@ -619,6 +621,17 @@ To be removed when emacs dependency reaches >=27.1."
       (setcar (nthcdr 5 event) reply)
     ;; Backward compat: extend old 5-element tuples.
     (nconc event (list reply))))
+
+(defsubst org-caldav-event-inactive (event)
+  "Get the timestamps of EVENT that a sync made inactive in Org."
+  (nth 6 event))
+
+(defun org-caldav-event-set-inactive (event text)
+  "Set the timestamps of EVENT that a sync made inactive in Org to TEXT."
+  (when (or text (org-caldav-event-inactive event))
+    (while (< (length event) 7)
+      (nconc event (list nil)))
+    (setcar (nthcdr 6 event) text)))
 
 (defsubst org-caldav-use-oauth2 ()
   (symbolp org-caldav-url))
@@ -1202,11 +1215,17 @@ Are you really sure? ")))
 	  (org-caldav-debug-print 1
 	   (format "Org UID %s: New" uid))
 	  (org-caldav-add-event uid md5 nil nil 'new-in-org))
+	 ((org-caldav--inactive-entry-p event)
+	  (org-caldav-debug-print 1
+	   (format "Org UID %s: Not in Cal anymore, or canceled" uid))
+	  (unless (eq (org-caldav-event-status event) 'gone)
+	    (org-caldav-event-set-status event 'in-org)))
 	 ((not (string= md5 (org-caldav-event-md5 event)))
 	  ;; Event exists but has changed MD5, so mark it as changed.
 	  (org-caldav-debug-print 1
 	   (format "Org UID %s: Changed" uid))
 	  (org-caldav-event-set-md5 event md5)
+	  (org-caldav-event-set-inactive event nil)
 	  (org-caldav-event-set-status event 'changed-in-org))
 	 ((eq (org-caldav-event-status event) 'new-in-org)
           ;; FIXME This only detects duplicate events that are new. It
@@ -1233,6 +1252,10 @@ Are you really sure? ")))
 	(org-caldav-debug-print
 	 1 (format "Cal UID %s: Imported, keeping" (car cur)))
 	(org-caldav-event-set-status cur 'synced))
+       ((org-caldav--inactive-entry-p cur)
+	(org-caldav-debug-print
+	 1 (format "Cal UID %s: Canceled in Cal, not exported" (car cur)))
+	(org-caldav-event-set-status cur 'in-org))
        ((and org-caldav-verify-org-deletions
 	     (org-caldav--id-in-files-p (car cur)))
 	(org-caldav-debug-print
@@ -1253,6 +1276,19 @@ Are you really sure? ")))
       (prog1 (org-entry-get marker "ICAL_EVENT")
 	(set-marker marker nil)))))
 
+(defun org-caldav--inactive-entry-p (event)
+  "Return non-nil if a sync made the entry of EVENT inactive, and it still is.
+The event is gone, or it is in the calendar without an instance.  Org then
+usually does not export the entry, and has nothing new for the calendar.
+But if the user gave the entry another active timestamp, it does."
+  (when-let* (((org-caldav-event-inactive event))
+	      ((gethash (car event) (org-caldav--entries)))
+	      (marker (org-caldav--find-entry (car event))))
+    (prog1 (org-with-point-at marker
+	     (and (org-caldav--inactive-timestamps event)
+		  (not (org-caldav--timestamps-place nil t))))
+      (set-marker marker nil))))
+
 (defun org-caldav-update-eventdb-from-cal ()
   "Update event database from calendar."
   (org-caldav-debug-print 1 "=== Updating EventDB from Cal")
@@ -1270,7 +1306,7 @@ Are you really sure? ")))
 	 (format "Cal UID %s: New" (car cur)))
 	(org-caldav-add-event (car cur) nil (cdr cur) nil
 			      ;; It can come from another calendar.
-			      (if (nth 1 (gethash (car cur) (org-caldav--entries)))
+			      (if (gethash (car cur) (org-caldav--entries))
 				  'back-in-cal
 				'new-in-cal)))
        ((eq (org-caldav-event-status dbentry) 'ignored)
@@ -2130,7 +2166,7 @@ The next sync tries again."
   "Update the event CUR in Org, which is number COUNTER of TOTAL."
   (let ((uid (car cur))
 	eventdata-alist event-exceptions event-exdates buf timesync is-todo
-	timestamps)
+	timestamps written)
     (catch 'next
       (let ((event-buf (org-caldav-get-event uid)))
 	(unless event-buf
@@ -2164,8 +2200,8 @@ The next sync tries again."
       (setq timestamps
 	    (lambda (&optional own)
 	      (unless is-todo
-		(org-caldav--event-timestamps
-		 eventdata-alist event-exceptions event-exdates own))))
+		(setq written (org-caldav--event-timestamps
+			       eventdata-alist event-exceptions event-exdates own)))))
       (message "Getting event %d of %d Cal --> Org: %s"
 	       counter total
 	       (or (alist-get 'summary eventdata-alist) uid))
@@ -2235,8 +2271,10 @@ which can only be synced to calendar. Ignoring." uid))
                            `((marker . ,(org-id-find (car cur) t))))
 	  (when (null .marker)
 	    (error "Could not find UID %s." (car cur)))
-	  (when (eq (org-caldav-event-status cur) 'back-in-cal)
-	    (org-caldav--set-active cur .marker t))
+	  (when (or is-todo (eq org-caldav-sync-changes-to-org 'title-only))
+	    (unless (org-caldav--canceled-timestamp (funcall timestamps))
+	      (org-caldav--set-active cur .marker t))
+	    (setq written nil))
 	  (with-current-buffer (marker-buffer .marker)
 	    (goto-char (marker-position .marker))
 	    (when org-caldav-backup-file
@@ -2278,7 +2316,13 @@ which can only be synced to calendar. Ignoring." uid))
 				'orgsexp
 			      (let ((own (not (org-entry-get nil "ICAL_EVENT"))))
 				(org-caldav--replace-timestamps
-				 .marker (funcall timestamps own) t own))
+				 .marker (funcall timestamps own)
+				 (org-with-point-at .marker
+				   (org-caldav--inactive-timestamps cur))
+				 (org-caldav--inactive
+				  (org-caldav-create-time-range
+				   .start-d .start-t .end-d .end-t nil))
+				 own))
 			      t)))
                     (widen))
                 ;; Sync scheduled
@@ -2312,6 +2356,8 @@ which can only be synced to calendar. Ignoring." uid))
 		  org-caldav-sync-result)
             ))))
       ;; Update the event database.
+      (when written
+	(org-caldav-event-set-inactive cur (org-caldav--canceled-timestamp written)))
       (org-caldav-event-set-status cur 'synced)
       ;; Store imported reply in sync state and update org heading.
       (let ((att (cdr (assq 'attendee-data eventdata-alist))))
@@ -2442,27 +2488,44 @@ If the entries should go, use `M-x org-caldav-sync-allow-deletions'."))))
 	(display-warning 'org-caldav warning :warning))
       (error "%s" (string-join warnings "\n")))))
 
+(defun org-caldav--inactive-timestamps (event)
+  "Return what a sync made inactive in the entry of EVENT at point.
+This is the text of its timestamps, or nil if the user changed them.
+Older versions did not note them.  They are then the lines where the import
+writes timestamps, in an entry whose event is gone or back."
+  (save-excursion
+    (if-let* ((text (org-caldav-event-inactive event)))
+	(progn
+	  (org-back-to-heading t)
+	  (when (search-forward text (org-entry-end-position) t)
+	    text))
+      (when-let* (((memq (org-caldav-event-status event) '(gone back-in-cal)))
+		  ((org-entry-get nil "ICAL_EVENT"))
+		  (place (progn (org-end-of-meta-data t)
+				(org-caldav--timestamp-lines org-ts-regexp-inactive))))
+	(buffer-substring-no-properties (car place) (cdr place))))))
+
 (defun org-caldav--set-active (event marker active)
   "Make the timestamps of EVENT in its entry at MARKER ACTIVE, or inactive.
-These are the lines where the import writes them, between the drawers
-and the text of the entry.  Return non-nil if this changed the entry."
+Only those become active that a sync made inactive.  Return non-nil if
+this changed the entry."
   (org-with-point-at marker
-    (let* ((synced (equal (org-caldav-event-md5 event) (org-caldav--entry-md5)))
-	   (regexp (if active org-ts-regexp-inactive org-ts-regexp))
-	   (line (format "[ \t]*%s\\(?:--?-?%s\\)?[ \t]*$" regexp regexp))
-	   changed)
-      (org-end-of-meta-data t)
-      (while (and (not (eobp)) (looking-at line))
+    (let ((synced (equal (org-caldav-event-md5 event) (org-caldav--entry-md5)))
+	  (inactive (org-caldav--inactive-timestamps event)))
+      (when-let* ((place (if active
+			     (and inactive (org-caldav--timestamps-place inactive))
+			   (unless inactive
+			     (org-caldav--timestamps-place
+			      nil (not (org-entry-get nil "ICAL_EVENT")))))))
 	(pcase-dolist (`(,from ,to) (if active '((?\[ ?<) (?\] ?>)) '((?< ?\[) (?> ?\]))))
-	  (subst-char-in-region (point) (line-end-position) from to))
-	(setq changed t)
-	(forward-line))
-      (when changed
-	(goto-char marker)
+	  (subst-char-in-region (car place) (cdr place) from to))
+	(org-caldav-event-set-inactive
+	 event (unless active
+		 (buffer-substring-no-properties (car place) (cdr place))))
 	;; A change that the user made in Org still counts as one.
 	(when synced
-	  (org-caldav-event-set-md5 event (org-caldav--entry-md5))))
-      changed)))
+	  (org-caldav-event-set-md5 event (org-caldav--entry-md5)))
+	t))))
 
 (defun org-caldav--check-gone (event)
   "Ask the server if EVENT, which it did not list, is really gone.
@@ -2645,12 +2708,15 @@ To keep them out of the agenda instead, set `org-caldav-delete-org-entries' to `
     (dolist (cur events)
       (setq counter (1+ counter))
       ;; One event that Org cannot take must not stop the others.
-      (condition-case err
-	  (org-caldav--atomically
-	   (lambda ()
-	     (org-caldav--update-event-in-org cur counter (length events))))
-	(org-caldav-no-answer (signal (car err) (cdr err)))
-	(error (org-caldav--import-failed cur err))))
+      (let ((before (copy-sequence (cdr cur))))
+	(condition-case err
+	    (org-caldav--atomically
+	     (lambda ()
+	       (org-caldav--update-event-in-org cur counter (length events))))
+	  (org-caldav-no-answer (signal (car err) (cdr err)))
+	  ;; Its entry is as before too.
+	  (error (setcdr cur before)
+		 (org-caldav--import-failed cur err)))))
     (unless (eq org-caldav-delete-org-entries 'never)
       (org-caldav--update-gone-events events)))
   ;; Save the inbox file once at the end.
@@ -3292,11 +3358,11 @@ Returns nil for unknown values."
 
 (defun org-caldav--ensure-blank-line-before-timestamp ()
   "Ensure a blank line precedes the entry's first bare timestamp.
-Only modify entries whose first body element is an active timestamp."
+Only modify entries whose first body element is a timestamp."
   (save-excursion
     (org-back-to-heading)
     (org-end-of-meta-data t)
-    (when (looking-at (concat "^[ \t]*" org-tsr-regexp "[ \t]*$"))
+    (when (looking-at (concat "^[ \t]*" org-tsr-regexp-both "[ \t]*$"))
       (unless (save-excursion
                 (forward-line -1)
                 (looking-at-p "^[ \t]*$"))
@@ -3854,7 +3920,8 @@ EXCEPTIONS are its moved instances, and EXDATES the dates of the canceled
 ones.  All are as from `org-caldav-convert-event-or-todo--from-buffer'.
 
 A moved instance counts even if the rule of EVENT does not have it, as
-after a change of the rule.
+after a change of the rule.  If no instance is left, the only timestamp is
+an inactive one with the date of EVENT.
 
 An event that repeats until some time gets one timestamp for each
 instance.  One without an end gets a repeater, or several, such as one
@@ -3948,9 +4015,16 @@ it repeats, so only EXCEPTIONS and EXDATES count."
 		 (and (memq instance repeaters) cycle))
 		timestamps)))
       (or (nreverse timestamps)
-	  (list (org-caldav-create-time-range
-		 .start-d .start-t .end-d .end-t .e-type
-		 (and repeaters rule)))))))
+	  (list (org-caldav--inactive
+		 (org-caldav-create-time-range
+		  .start-d .start-t .end-d .end-t .e-type)))))))
+
+(defun org-caldav--canceled-timestamp (timestamps)
+  "Return the inactive timestamp in TIMESTAMPS, or nil.
+TIMESTAMPS is from `org-caldav--event-timestamps', which returns one if
+the event has no instance left."
+  (when (string-match "\\[.*" (or (car timestamps) ""))
+    (match-string 0 (car timestamps))))
 
 (defun org-caldav--timestamp-lines (regexp)
   "Return where the lines from point on have only timestamps like REGEXP.
@@ -3965,13 +4039,18 @@ The value is (BEG . END) without the space around them, or nil."
     (when beg
       (cons beg end))))
 
-(defun org-caldav--timestamps-place (&optional own)
+(defun org-caldav--timestamps-place (&optional inactive own dates)
   "Return where the entry at point has the timestamps of its event.
-The value is (BEG . END), or nil.  The import writes them on lines of their
-own, between the drawers of the entry and its text.
+The value is (BEG . END), or nil.  If a sync made them inactive, INACTIVE is
+their text.  The import writes them on lines of their own, between the
+drawers of the entry and its text.
 
 If OWN is non-nil, the entry comes from Org.  The first active timestamp
-in its heading or its text then counts too."
+in its heading or its text then counts too.
+
+If there is none, the text can also begin with DATES, the first date of the
+event as an inactive timestamp.  Another Emacs that syncs the same file, or
+the user, wrote it."
   (save-excursion
     (let* ((beg (progn (org-back-to-heading t) (point)))
 	   (end (org-entry-end-position))
@@ -3990,11 +4069,19 @@ in its heading or its text then counts too."
 		      (beginning-of-line)
 		      (throw 'found (or (org-caldav--timestamp-lines org-ts-regexp)
 					place)))))))))
-      (or (progn (goto-char text)
+      (or (when inactive
+	    (goto-char beg)
+	    (when (search-forward inactive end t)
+	      (cons (match-beginning 0) (match-end 0))))
+	  (progn (goto-char text)
 		 (org-caldav--timestamp-lines org-ts-regexp))
 	  (when own
 	    (or (funcall first-active beg (progn (goto-char beg) (line-end-position)))
-		(funcall first-active text end)))))))
+		(funcall first-active text end)))
+	  (progn (goto-char text)
+		 (when (and dates
+			    (looking-at (format "[ \t]*\\(%s\\)[ \t]*$" (regexp-quote dates))))
+		   (cons (match-beginning 1) (match-end 1))))))))
 
 (defconst org-caldav--timestamps-version 3
   "Number that grows when `org-caldav--event-timestamps' gives other results.
@@ -4143,38 +4230,41 @@ The values are as in `org-caldav--response-timestamps'."
   "Return those of UIDS that the hash table TIMESTAMPS does not have."
   (seq-filter (lambda (uid) (eq 'missing (gethash uid timestamps 'missing))) uids))
 
-(defun org-caldav--replace-timestamps (marker timestamps &optional all own)
+(defun org-caldav--replace-timestamps (marker timestamps &optional inactive dates own)
   "Give the entry at MARKER the TIMESTAMPS, if it has others.
 Return non-nil if this changed the entry.  Nothing else in it changes.
-OWN is as in `org-caldav--timestamps-place'.
+INACTIVE, DATES and OWN are as in `org-caldav--timestamps-place'.
 
-An entry without timestamps in that place stays as it is.  But if ALL is
+An entry without timestamps in that place stays as it is.  But if DATES is
 non-nil, because its event changed, it gets them at the start of its text."
   (org-with-point-at marker
-    (let (changed place)
+    (let ((canceled (org-caldav--canceled-timestamp timestamps))
+	  changed place)
       (when (string-match "\\`[A-Z]+: " (or (car timestamps) ""))
 	(let* ((keyword (match-string 0 (car timestamps)))
 	       (first (pop timestamps)))
 	  (forward-line)
 	  (cond
 	   ((not (and (looking-at-p org-planning-line-re)
-		      (re-search-forward (concat keyword org-tsr-regexp)
+		      (re-search-forward (concat keyword org-tsr-regexp-both)
 					 (line-end-position) t)))
-	    (when all
+	    (when dates
 	      (push (string-remove-prefix keyword first) timestamps)))
 	   ((not (equal (match-string 0) first))
 	    (replace-match first t t)
 	    (setq changed t)))
 	  (goto-char marker)))
-      (setq place (org-caldav--timestamps-place (and timestamps own)))
+      (setq place (if timestamps
+		      (org-caldav--timestamps-place inactive own (or dates canceled))
+		    (org-caldav--timestamps-place)))
       (cond
        ((null place)
-	(when (and timestamps all)
+	(when (and timestamps dates)
 	  (org-caldav--insert-timestamps timestamps)
 	  (setq changed t)))
        ((null timestamps)
 	;; The planning line has the only one.
-	(when all
+	(when (or dates canceled)
 	  (delete-region (progn (goto-char (car place)) (line-beginning-position))
 			 (progn (goto-char (cdr place)) (forward-line) (point)))
 	  (setq changed t)))
@@ -4195,7 +4285,7 @@ non-nil, because its event changed, it gets them at the start of its text."
 	    (insert (org-caldav--inactive old))
 	    (org-caldav--insert-timestamps timestamps)))
 	(setq changed t)))
-      (when all
+      (when dates
 	(org-caldav--ensure-blank-line-before-timestamp))
       changed)))
 
@@ -4215,8 +4305,15 @@ non-nil, because its event changed, it gets them at the start of its text."
 	 (md5 (lambda ()
 		(org-with-point-at marker
 		  (org-caldav--entry-md5))))
-	 (synced (equal (org-caldav-event-md5 event) (funcall md5))))
-    (when (org-caldav--replace-timestamps marker timestamps)
+	 (synced (equal (org-caldav-event-md5 event) (funcall md5)))
+	 (changed (org-caldav--replace-timestamps
+		   marker timestamps
+		   (org-with-point-at marker
+		     (org-caldav--inactive-timestamps event))))
+	 (canceled (org-caldav--canceled-timestamp timestamps)))
+    (when (or changed canceled)
+      (org-caldav-event-set-inactive event canceled))
+    (when changed
       (org-caldav-debug-print
        1 (format "Event UID %s: New timestamps" (car event)))
       ;; A change that the user made in Org still counts as one.

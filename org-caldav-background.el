@@ -1287,10 +1287,11 @@ arguments URL, METHOD, DATA and HEADERS are those of
         (org-caldav-background--outdated run) nil
         (org-caldav-background--results run)
         (append org-caldav-sync-result (org-caldav-background--results run)))
-  ;; The export still has the entries that this sync deleted from Org, but
-  ;; it never had those that were imported.
+  ;; The export still has the entries that this sync deleted from Org, and
+  ;; may lack those that it made active.  It never had those that were
+  ;; imported.
   (when (cl-some (lambda (result)
-                   (when-let* (((eq (nth 3 result) 'removed-from-org))
+                   (when-let* (((memq (nth 3 result) '(removed-from-org cal->org)))
                                (entry (gethash (nth 1 result) (org-caldav--entries))))
                      (not (nth 1 entry))))
                  org-caldav-sync-result)

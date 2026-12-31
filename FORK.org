@@ -59,7 +59,7 @@ These entries also stay when others are deleted:
 - An entry in a file that is not synced, for example because you refiled it.
 - An imported entry for which you answered no.
 
-Their timestamps become inactive as well.  This concerns only the lines between the drawers of the entry and its text, where the import writes the timestamps.  It happens once, so you can make them active again.  If the event comes back, the import updates the same entry and makes its timestamps active.
+Their timestamps become inactive as well.  In an imported entry, these are the lines between its drawers and its text, where the import writes them.  In an entry that you wrote, they can also be elsewhere, see [[*Entries that you wrote]].  It happens once, so you can make them active again.  If the event comes back, the import updates the same entry and makes these timestamps active.  Other inactive timestamps stay inactive.
 
 An event can be missing in one calendar because someone moved it to another one of ~org-caldav-calendars~.  If both use the same files, the entry of an imported event then belongs to the other calendar.  If the calendar that lost the event is synced first, the entry is deleted and imported again, without what you wrote in it.
 
@@ -89,6 +89,10 @@ An imported event gets the properties =ORGANIZER=, =REQ_PARTICIPANTS=, =OPT_PART
 - A canceled instance has no timestamp.
 - A moved instance has a timestamp with its new date.  This also holds if the rule of the event does not have its old date, as after a change of the rule.
 - If you are invited to some instances of a series, and not to the series, the entry has a timestamp for each of them.
+
+If no instance is left, the entry stays, with the first date of the event as its only timestamp.  This timestamp is inactive, so the entry is not in the agenda.  Once an instance is back, the entry has active timestamps again.
+
+If the entry is one that you wrote, Org does not export it anymore, but its event stays in the calendar.  To bring the event back from Org, make the timestamp active or add another one.  The next sync then exports the entry.  If you delete the entry, the sync deletes the event.
 
 ** Entries that you wrote
 
@@ -127,7 +131,7 @@ The saved state therefore records the time zone of these hours.  The first sync 
 
 This sync changes nothing but the timestamps between the drawers of an entry and its text:
 
-- It also replaces timestamps that you changed or added there.
+- It also replaces timestamps that you changed or added there.  If no instance of the event is left, its timestamp becomes inactive again.
 - An entry whose text does not begin with a timestamp stays as it is.
 - An entry that you wrote in Org keeps its hours, and is not exported because of the change.  If you edit the entry later, its event gets the hours that are in Org.  An imported task counts as an entry that you wrote.
 - An entry keeps its hours if its event is gone from the calendar, or if it is in a file that is not synced.

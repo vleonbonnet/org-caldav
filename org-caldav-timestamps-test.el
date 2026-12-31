@@ -63,7 +63,7 @@ the properties of a moved instance."
           "END:VCALENDAR\n"))
 
 (defun org-caldav-timestamps-test-import (&rest event)
-  "Import EVENT, and return its timestamps in Org without the brackets.
+  "Import EVENT, and return its timestamps in Org without the angle brackets.
 EVENT is as for `org-caldav-timestamps-test-ics', without the UID."
   (let* ((directory (file-name-as-directory (make-temp-file "org-caldav-test" t)))
          (org-caldav-inbox (expand-file-name "inbox.org" directory))
@@ -83,8 +83,9 @@ EVENT is as for `org-caldav-timestamps-test-ics', without the UID."
               (org-caldav--update-event-in-org (list "a@x" nil "1" 0 'new-in-cal) 1 1))
             (let (timestamps)
               (goto-char (point-min))
-              (while (re-search-forward "^<\\(.*\\)>$" nil t)
-                (push (match-string-no-properties 1) timestamps))
+              (while (re-search-forward "^\\(?:<\\(.*\\)>\\|\\[.*\\]\\|[A-Z]+: [[<].*\\)$" nil t)
+                (push (or (match-string-no-properties 1) (match-string-no-properties 0))
+                      timestamps))
               (nreverse timestamps)))
         (set-buffer-modified-p nil)
         (kill-buffer)
@@ -535,6 +536,56 @@ of the first one."
 
 ;;; Canceled and moved instances
 
+(ert-deftest org-caldav-timestamps-all-canceled ()
+  "An event without an instance has its first date as an inactive timestamp."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (dolist (event
+             '(;; The calendar does not show such a meeting.
+               ("DTSTART;TZID=America/Los_Angeles:20270105T170000 DURATION:PT30M RRULE:FREQ=WEEKLY;UNTIL=20270109T075959Z;BYDAY=FR,MO,TH,TU,WE EXDATE;TZID=America/Los_Angeles:20270105T170000 EXDATE;TZID=America/Los_Angeles:20270106T170000 EXDATE;TZID=America/Los_Angeles:20270107T170000 EXDATE;TZID=America/Los_Angeles:20270108T170000")
+               ("DTSTART;TZID=America/Los_Angeles:20270105T170000 DURATION:PT30M RRULE:FREQ=WEEKLY;COUNT=2 EXDATE;TZID=America/Los_Angeles:20270105T170000,20270112T170000")
+               ("DTSTART;TZID=America/Los_Angeles:20270105T170000 DURATION:PT30M RRULE:FREQ=WEEKLY;COUNT=1 EXDATE:20270106T010000Z")
+               ("DTSTART;TZID=America/Los_Angeles:20270105T170000 DURATION:PT30M EXDATE;TZID=America/Los_Angeles:20270105T170000")
+               ;; A rule that ends before the event starts.
+               ("DTSTART;TZID=America/Los_Angeles:20270105T170000 DURATION:PT30M RRULE:FREQ=DAILY;UNTIL=20270101T000000Z EXDATE;TZID=America/Los_Angeles:20270105T170000")
+               ;; Without an end, but there is no February 30.
+               ("DTSTART;TZID=America/Los_Angeles:20270105T170000 DURATION:PT30M RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=30 EXDATE;TZID=America/Los_Angeles:20270105T170000")))
+      (should (equal (apply #'org-caldav-timestamps-test-import event)
+                     '("[2027-01-05 Tue 17:00-17:30]"))))
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;VALUE=DATE:20270105 DTEND;VALUE=DATE:20270106 RRULE:FREQ=DAILY;COUNT=2 EXDATE;VALUE=DATE:20270105,20270106")
+                   '("[2027-01-05 Tue]")))
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;VALUE=DATE:20270105 DTEND;VALUE=DATE:20270108 RRULE:FREQ=WEEKLY;UNTIL=20270112 EXDATE;VALUE=DATE:20270105 EXDATE;VALUE=DATE:20270112")
+                   '("[2027-01-05 Tue]--[2027-01-07 Thu]")))))
+
+(ert-deftest org-caldav-timestamps-canceled-until-now ()
+  "The repeater of a series starts at the first instance that is left."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;TZID=America/Los_Angeles:20270105T170000 DURATION:PT30M RRULE:FREQ=WEEKLY EXDATE;TZID=America/Los_Angeles:20270105T170000,20270112T170000,20270119T170000")
+                   '("2027-01-26 Tue 17:00-17:30 +1w")))
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;TZID=America/Los_Angeles:20270105T170000 DURATION:PT30M RRULE:FREQ=WEEKLY;BYDAY=TU,TH EXDATE;TZID=America/Los_Angeles:20270105T170000,20270107T170000,20270112T170000")
+                   '("2027-01-14 Thu 17:00-17:30 +1w" "2027-01-19 Tue 17:00-17:30 +1w")))
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;VALUE=DATE:20270105 DTEND;VALUE=DATE:20270106 RRULE:FREQ=DAILY EXDATE;VALUE=DATE:20270105,20270106")
+                   '("2027-01-07 Thu +1d")))))
+
+(ert-deftest org-caldav-timestamps-own-canceled ()
+  "The entry of an event without an instance has no repeater, also if it is from Org."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (cl-flet ((own (exdates &rest rule)
+                (org-caldav--event-timestamps
+                 `((start-d . "5 1 2027") (start-t . "09:00") (end-d . "5 1 2027") (end-t . "10:00")
+                   (clock 0 0 17 5 1 2027 nil -1 nil) (zone . t) (rrule-props ,@rule))
+                 nil exdates t)))
+      (should (equal (own '("20270105" "20270112") '(FREQ "WEEKLY") '(COUNT "2"))
+                     '("[2027-01-05 Tue 09:00-10:00]")))
+      (should (equal (own '("20270105"))
+                     '("[2027-01-05 Tue 09:00-10:00]")))
+      (should (equal (own '("20270105" "20270112") '(FREQ "WEEKLY"))
+                     '("<2027-01-19 Tue 09:00-10:00 +1w>"))))))
+
 (ert-deftest org-caldav-timestamps-moved-from-elsewhere ()
   "A moved instance has its new date, also if the rule does not have the old one."
   (org-caldav-timestamps-test-in 'los-angeles
@@ -593,6 +644,16 @@ of the first one."
                       (instance "20270112" "20270113") (instance "20270105" "20270105"))
                      '("2027-01-05 Tue 09:00-09:30" "2027-01-13 Wed 09:00-09:30"))))))
 
+(ert-deftest org-caldav-timestamps-scheduled-canceled ()
+  "The first timestamp that is left has the keyword that the title asks for."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (let ((event '((start-d . "5 1 2027") (end-d . "5 1 2027") (e-type . "S")
+                   (rrule-props (FREQ "WEEKLY") (COUNT "3")))))
+      (should (equal (org-caldav--event-timestamps event nil '("20270105"))
+                     '("SCHEDULED: <2027-01-12 Tue>" "<2027-01-19 Tue>")))
+      (should (equal (org-caldav--event-timestamps event nil '("20270105" "20270112" "20270119"))
+                     '("SCHEDULED: [2027-01-05 Tue]"))))))
+
 ;;; Several repeaters in one entry
 
 (ert-deftest org-caldav-timestamps-agenda ()
@@ -631,7 +692,7 @@ of the first one."
                                           (string-replace "<1>" "<2027-01-05 Tue 09:00>" text))))
                  (marker (copy-marker (1+ (length before)))))
             (org-caldav--replace-timestamps
-             (copy-marker 1) '("<2027-01-05 Tue 09:00>" "<2027-01-12 Tue 09:00>") t)
+             (copy-marker 1) '("<2027-01-05 Tue 09:00>" "<2027-01-12 Tue 09:00>") nil "[2027-01-05 Tue 09:00]")
             (should (equal (buffer-string) (funcall dates (concat after next))))
             (unless (equal next "")
               (should (equal next (buffer-substring marker (point-max)))))))))))

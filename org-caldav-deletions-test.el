@@ -980,9 +980,13 @@ Return a function from a timestamp to the text of the entries with it."
                     (should (equal entries (org-caldav-deletions-test-entries inbox)))
                     entries)))
         (should (equal (put "20300101" "20300102") (funcall with "<2030-01-02 Wed 10:00-11:00>")))
+        (should (equal (put "SUMMARY:" "EXDATE:20300102T100000\r\nSUMMARY:")
+                       (funcall with "[2030-01-02 Wed 10:00-11:00]")))
+        (should (equal (put "EXDATE:20300102T100000" "COMMENT:Back")
+                       (funcall with "<2030-01-02 Wed 10:00-11:00>")))
         (let* ((first "<2030-01-02 Wed 10:00-11:00>")
                (second "<2030-01-09 Wed 10:00-11:00>")
-               (entries (put "SUMMARY:" "RRULE:FREQ=WEEKLY;COUNT=2\r\nSUMMARY:")))
+               (entries (put "COMMENT:Back" "RRULE:FREQ=WEEKLY;COUNT=2")))
           ;; Two of them do not fit into a heading or a sentence.
           (should (equal (seq-take entries 3)
                          (mapcar (lambda (entry)
@@ -1046,6 +1050,414 @@ Return a function from a timestamp to the text of the entries with it."
       (should (equal (put 1 1) "SCHEDULED: <2030-01-01 Tue 10:00-11:00>\n"))
       (should (equal (put 8 2) "SCHEDULED: <2030-01-08 Tue 10:00-11:00>\n<2030-01-15 Tue 10:00-11:00>\n"))
       (should (equal (put 2 1) "SCHEDULED: <2030-01-02 Wed 10:00-11:00>\n")))))
+
+;;; Events without an instance
+
+(defun org-caldav-deletions-test-put-series (uid &rest canceled)
+  "Store the invitation UID to three weekly meetings.
+CANCELED are the days in January of those that are canceled."
+  (org-caldav-test-put
+   uid (org-caldav-test-ics
+        uid (concat "Event " uid)
+        (concat "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:me@example.com\r\n"
+                "RRULE:FREQ=WEEKLY;COUNT=3\r\n"
+                (mapconcat (lambda (day) (format "EXDATE:203001%02dT100000Z\r\n" day))
+                           canceled "")))))
+
+(defun org-caldav-deletions-test-cancel (uid &optional line)
+  "Cancel the event UID in the calendar with the property LINE.
+Without LINE, it is not canceled anymore."
+  (org-caldav-test-put
+   uid (string-replace
+        "SUMMARY:" (concat line (when line "\r\n") "SUMMARY:")
+        (replace-regexp-in-string "^EXDATE:.*\n" "" (org-caldav-test-event uid)))))
+
+(defun org-caldav-deletions-test-edit (inbox uid regexp text)
+  "Put TEXT in place of REGEXP in the entry of UID in the buffer INBOX."
+  (with-current-buffer inbox
+    (goto-char (org-find-property "ID" uid))
+    (org-back-to-heading)
+    (should (re-search-forward regexp (org-entry-end-position) t))
+    (replace-match text t t)
+    (save-buffer)))
+
+(ert-deftest org-caldav-deletions-canceled ()
+  "A series without an instance leaves the agenda, until one is back."
+  (org-caldav-deletions-test-dates
+    (org-caldav-deletions-test-put-series "a1")
+    (sync #'org-caldav-sync)
+    ;; A note that begins like the timestamp of a canceled event.
+    (org-caldav-deletions-test-edit
+     inbox "a1" "<2030-01-15 Tue 10:00-11:00>\n"
+     "<2030-01-15 Tue 10:00-11:00>\n[2030-01-01 Tue 10:05]\nWe talked.\n** Child\n:PROPERTIES:\n:ID: child\n:END:\n<2030-01-02 Wed>\n")
+    (let ((text (org-caldav-test-text inbox))
+          (all "\n<2030-01-01 Tue 10:00-11:00>\n<2030-01-08 Tue 10:00-11:00>\n<2030-01-15 Tue 10:00-11:00>\n[2030-01-01 Tue 10:05]\n"))
+      (should (string-search all text))
+      (pcase-dolist (`(,canceled ,timestamps)
+                     '(((1 8 15) "[2030-01-01 Tue 10:00-11:00]")
+                       ((1 8) "<2030-01-15 Tue 10:00-11:00>")
+                       ((15 8 1) "[2030-01-01 Tue 10:00-11:00]")
+                       (nil nil)))
+        (apply #'org-caldav-deletions-test-put-series "a1" canceled)
+        (should-not (car (sync #'org-caldav-sync)))
+        (should (equal (org-caldav-sync-summary) "org-caldav sync: 1 imported."))
+        (let ((new (if timestamps
+                       (string-replace
+                        all (concat "\n" timestamps "\n[2030-01-01 Tue 10:05]\n") text)
+                     text)))
+          (should (equal new (org-caldav-test-text inbox)))
+          (should (equal (org-caldav-event-md5 (assoc "a1" (funcall state)))
+                         (org-caldav-generate-md5-for-org-entry "a1")))
+          ;; Nothing is left to do.
+          (cl-incf org-caldav-test-ctag)
+          (should-not (cl-set-difference (cdr (sync #'org-caldav-sync)) '("PROPFIND") :test #'equal))
+          (should-not org-caldav-sync-result)
+          (should (equal new (org-caldav-test-text inbox))))))))
+
+(ert-deftest org-caldav-deletions-canceled-new ()
+  "A canceled event has an entry outside the agenda with each value of the option."
+  (dolist (changes '(title-and-timestamp title-only timestamp-only all))
+    (org-caldav-deletions-test-dates
+      (setq org-caldav-sync-changes-to-org changes)
+      (cl-flet ((inactive ()
+                  (cl-incf org-caldav-test-ctag)
+                  (should-not (seq-intersection (cdr (sync #'org-caldav-sync)) '("GET" "PUT" "DELETE")))
+                  (should (org-caldav-test-event "m1"))
+                  (org-caldav-test-count (org-caldav-test-text inbox) "^\\[2030-01-01 Tue 10:00-11:00\\]$")))
+        (org-caldav-deletions-test-put-series "a1" 1 8 15)
+        ;; With this value, an entry that has a timestamp keeps it.
+        (unless (eq changes 'title-only)
+          (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000"))
+        (sync #'org-caldav-sync)
+        (should (= (inactive) (if (eq changes 'title-only) 1 2)))
+        ;; Something else changes.
+        (org-caldav-deletions-test-put-series "a1" 15 8 1)
+        (sync #'org-caldav-sync)
+        (should (= (inactive) (if (eq changes 'title-only) 1 2)))
+        (org-caldav-deletions-test-put-series "a1" 8 15)
+        (org-caldav-deletions-test-cancel "m1")
+        (sync #'org-caldav-sync)
+        (should (= (inactive) 0))
+        (let ((text (org-caldav-test-text inbox)))
+          (should (= 4 (org-caldav-test-count text "^<2030-01-01 Tue 10:00-11:00>$")))
+          (should (string-match-p "\n\\* Event a1\n\\(?::.*\n\\)+\n<2030" text))
+          (should-not (string-search "[2030" text)))))))
+
+(ert-deftest org-caldav-deletions-canceled-own ()
+  "The event of an entry that comes from Org stays in the calendar when canceled."
+  (org-caldav-deletions-test-dates
+    (let* ((active (org-caldav-test-text inbox))
+           (inactive (string-replace
+                      ":ID: m1\n:END:\n<2030-01-01 Tue 10:00-11:00>\n"
+                      ":ID: m1\n:END:\n\n[2030-01-01 Tue 10:00-11:00]\n" active)))
+      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (sync #'org-caldav-sync)
+      (should (equal inactive (org-caldav-test-text inbox)))
+      (let ((event (org-caldav-test-event "m1")))
+        ;; Changes in Org, first of another entry.
+        (org-caldav-deletions-test-edit inbox "m2" "Meeting 2" "Meeting two")
+        (sync #'org-caldav-sync)
+        (should (equal (org-caldav-sync-summary) "org-caldav sync: 1 exported."))
+        (should (equal event (org-caldav-test-event "m1")))
+        (org-caldav-deletions-test-edit inbox "m1" "11:00\\]\n" "11:00]\nA note\n")
+        (dotimes (_ 2)
+          (cl-incf org-caldav-test-ctag)
+          (should-not (cl-set-difference (cdr (sync #'org-caldav-sync)) '("PROPFIND") :test #'equal))
+          (should-not org-caldav-sync-result))
+        (should (equal event (org-caldav-test-event "m1"))))
+      ;; The event is back, and stays.
+      (org-caldav-deletions-test-cancel "m1")
+      (dotimes (_ 3)
+        (sync #'org-caldav-sync)
+        (should (string-search "\n\n<2030-01-01 Tue 10:00-11:00>\nA note\n" (org-caldav-test-text inbox)))
+        (should (org-caldav-test-event "m1"))
+        (cl-incf org-caldav-test-ctag))
+      (should-not org-caldav-sync-result)
+      ;; The user brings it back.
+      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (sync #'org-caldav-sync)
+      (org-caldav-deletions-test-edit
+       inbox "m1" "^\\[2030-01-01 Tue 10:00-11:00\\]" "<2030-01-01 Tue 10:00-11:00>")
+      (sync #'org-caldav-sync)
+      (should-not (string-search "EXDATE" (org-caldav-test-event "m1")))
+      ;; Or gives it a new date, and keeps the old one.
+      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (sync #'org-caldav-sync)
+      (org-caldav-deletions-test-edit
+       inbox "m1" "11:00\\]\n" "11:00]\n<2030-02-05 Tue 10:00-11:00>\n")
+      (sync #'org-caldav-sync)
+      (should (string-search "DTSTART:20300205" (org-caldav-test-event "m1")))
+      (should-not (string-search "EXDATE" (org-caldav-test-event "m1")))
+      (org-caldav-deletions-test-edit
+       inbox "m1" "\\[2030-01-01 Tue 10:00-11:00\\]\n<2030-02-05" "<2030-01-01")
+      (sync #'org-caldav-sync)
+      (should (string-search "DTSTART:20300101" (org-caldav-test-event "m1")))
+      ;; Now an inactive timestamp has its usual meaning.
+      (org-caldav-deletions-test-edit
+       inbox "m1" "^<2030-01-01 Tue 10:00-11:00>" "[2030-01-01 Tue 10:00-11:00]")
+      (sync #'org-caldav-sync)
+      (should-not (org-caldav-test-event "m1"))
+      ;; An entry that the user deletes takes its event along.
+      (org-caldav-deletions-test-cancel "m2" "EXDATE:20300101T100000")
+      (sync #'org-caldav-sync)
+      (should (org-caldav-test-event "m2"))
+      (with-current-buffer inbox
+        (goto-char (org-find-property "ID" "m2"))
+        (delete-region (org-entry-beginning-position) (org-entry-end-position))
+        (save-buffer))
+      (sync #'org-caldav-sync)
+      (should-not (org-caldav-test-event "m2")))))
+
+(ert-deftest org-caldav-deletions-canceled-and-gone ()
+  "A canceled event can also leave the calendar, and come back."
+  (dolist (back '(nil t))
+    (org-caldav-deletions-test-dates
+      (org-caldav-deletions-test-put-series "a1")
+      (sync #'org-caldav-sync)
+      (org-caldav-deletions-test-put-series "a1" 1 8 15)
+      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (sync #'org-caldav-sync)
+      (let ((text (org-caldav-test-text inbox))
+            (org-caldav-delete-org-entries 'deactivate)
+            (m1 (org-caldav-test-event "m1")))
+        (should (= 2 (org-caldav-test-count text "^\\[")))
+        (org-caldav-deletions-test-remove "a1" "m1")
+        (dotimes (_ 2)
+          (sync #'org-caldav-sync)
+          (should-not org-caldav-sync-result)
+          (should (equal text (org-caldav-test-text inbox)))
+          (should (equal '(gone gone)
+                         (mapcar (lambda (uid) (org-caldav-deletions-test-status (funcall state) uid))
+                                 '("a1" "m1"))))
+          (cl-incf org-caldav-test-ctag))
+        (apply #'org-caldav-deletions-test-put-series "a1" (unless back '(1 8 15)))
+        (org-caldav-test-put "m1" m1)
+        (when back
+          (org-caldav-deletions-test-cancel "m1"))
+        (sync #'org-caldav-sync)
+        (if (not back)
+            (should (equal text (org-caldav-test-text inbox)))
+          (should-not (string-search "[2030" (org-caldav-test-text inbox)))
+          (should (= 6 (org-caldav-test-count (org-caldav-test-text inbox) "^<2030"))))
+        (cl-incf org-caldav-test-ctag)
+        (should-not (member "DELETE" (cdr (sync #'org-caldav-sync))))
+        ;; And with the usual option.
+        (org-caldav-deletions-test-remove "a1" "m1")
+        (let ((org-caldav-delete-org-entries 'always))
+          (sync #'org-caldav-sync)
+          (should (equal (org-caldav-deletions-test-headings inbox) '("Meeting 2" "Meeting 3"))))))))
+
+(ert-deftest org-caldav-deletions-canceled-not-listed ()
+  "A canceled event that the server left out of its list is not gone."
+  (org-caldav-deletions-test-dates
+    (org-caldav-deletions-test-put-series "a1" 1 8 15)
+    (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+    (sync #'org-caldav-sync)
+    (let ((text (org-caldav-test-text inbox)))
+      (setq org-caldav-test-unlisted '("a1" "m1"))
+      (cl-incf org-caldav-test-ctag)
+      (dotimes (_ 2)
+        (sync #'org-caldav-sync)
+        (should (equal '(not-listed not-listed) (mapcar #'caddr org-caldav-sync-result)))
+        (should (equal text (org-caldav-test-text inbox))))
+      (setq org-caldav-test-unlisted nil)
+      (cl-incf org-caldav-test-ctag)
+      (should-not (member "DELETE" (cdr (sync #'org-caldav-sync))))
+      (should-not org-caldav-sync-result)
+      (should (org-caldav-test-event "m1")))))
+
+(ert-deftest org-caldav-deletions-canceled-fails ()
+  "If Org cannot take a canceled event, the next sync tries again."
+  (dolist (changes '(title-and-timestamp title-only))
+    (org-caldav-deletions-test-dates
+      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (sync #'org-caldav-sync)
+      (setq org-caldav-sync-changes-to-org changes)
+      (let ((text (org-caldav-test-text inbox))
+            (before (assoc "m1" (funcall state))))
+        (should (org-caldav-event-inactive before))
+        ;; After the change of the timestamp.
+        (cl-letf* ((step (if (eq changes 'title-only)
+                             'org-caldav-change-heading
+                           'org-caldav--ensure-blank-line-before-timestamp))
+                   (function (symbol-function step))
+                   ((symbol-function step)
+                    (lambda (&rest arguments)
+                      (apply function arguments)
+                      (error "Refused"))))
+          (org-caldav-deletions-test-cancel "m1")
+          (dotimes (_ 2)
+            (sync #'org-caldav-sync)
+            (should (equal (org-caldav-sync-summary) "org-caldav sync: 1 errors."))
+            (should (equal text (org-caldav-test-text inbox)))
+            (should (org-caldav-test-event "m1"))
+            (let ((after (assoc "m1" (funcall state))))
+              (should (equal (org-caldav-event-inactive before) (org-caldav-event-inactive after)))
+              (should (equal (org-caldav-event-md5 before) (org-caldav-event-md5 after))))
+            (cl-incf org-caldav-test-ctag)))
+        (sync #'org-caldav-sync)
+        (should (equal (org-caldav-sync-summary) "org-caldav sync: 1 imported."))
+        (should-not (string-search "[2030" (org-caldav-test-text inbox)))))))
+
+(ert-deftest org-caldav-deletions-canceled-lost-state ()
+  "Without a saved state, or with that of another Emacs, an entry stays the only one."
+  (dolist (lose '(all older))
+    (org-caldav-deletions-test-dates
+      (org-caldav-deletions-test-put-series "a1" 1 8 15)
+      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (sync #'org-caldav-sync)
+      (let ((text (org-caldav-test-text inbox)))
+        (cl-flet ((lose-state ()
+                    (setq org-caldav-background--snapshots nil)
+                    (if (eq lose 'all)
+                        (delete-file (org-caldav-sync-state-filename org-caldav-calendar-id))
+                      ;; It synced before the events were canceled.
+                      (org-caldav--call-with-saved-state
+                       (lambda ()
+                         (setq org-caldav-event-list
+                               (mapcar (lambda (event)
+                                         (if (org-caldav-event-inactive event)
+                                             (list (car event) (org-caldav-event-md5 event) "old" 0 'synced nil)
+                                           event))
+                                       org-caldav-event-list))
+                         (org-caldav-save-sync-state))))))
+          (setq org-caldav-verify-org-deletions t)
+          (unwind-protect
+              (progn
+                (lose-state)
+                (should-not (member "DELETE" (cdr (sync #'org-caldav-sync))))
+                (should (equal text (org-caldav-test-text inbox)))
+                (lose-state)
+                (org-caldav-deletions-test-put-series "a1" 1)
+                (org-caldav-deletions-test-cancel "m1")
+                (sync #'org-caldav-sync)
+                (let ((text (org-caldav-test-text inbox)))
+                  (should-not (string-search "[2030" text))
+                  (should (= 5 (org-caldav-test-count text "^<2030")))
+                  (should (= 4 (length (org-caldav-deletions-test-headings inbox))))))
+            (setq org-caldav-verify-org-deletions nil)))))))
+
+(ert-deftest org-caldav-deletions-canceled-title ()
+  "The title of an event can ask for a keyword before its first timestamp."
+  (dolist (changes '(title-and-timestamp title-only))
+    (org-caldav-deletions-test-dates
+      (setq org-caldav-sync-changes-to-org changes)
+      (cl-flet ((put (&rest canceled)
+                  (apply #'org-caldav-deletions-test-put-series "a1" canceled)
+                  (org-caldav-test-put "a1" (string-replace "SUMMARY:" "SUMMARY:S: " (org-caldav-test-event "a1")))
+                  (sync #'org-caldav-sync)
+                  (let ((text (org-caldav-test-text inbox)))
+                    (string-match "^\\* S: Event a1\n" text)
+                    (with-temp-buffer
+                      (insert (substring text (match-end 0)))
+                      (goto-char (point-min))
+                      (flush-lines "^:\\|^$")
+                      (buffer-string)))))
+        (should (equal (put 1 8 15) "SCHEDULED: [2030-01-01 Tue 10:00-11:00]\n"))
+        (if (eq changes 'title-only)
+            (should (equal (put) "SCHEDULED: <2030-01-01 Tue 10:00-11:00>\n"))
+          (should (equal (put 1) "SCHEDULED: <2030-01-08 Tue 10:00-11:00>\n<2030-01-15 Tue 10:00-11:00>\n"))
+          (should (equal (put) "SCHEDULED: <2030-01-01 Tue 10:00-11:00>\n<2030-01-08 Tue 10:00-11:00>\n<2030-01-15 Tue 10:00-11:00>\n"))
+          (should (equal (put 8 15) "SCHEDULED: <2030-01-01 Tue 10:00-11:00>\n"))
+          (put)
+          (should (equal (put 1 8 15) "SCHEDULED: [2030-01-01 Tue 10:00-11:00]\n")))))))
+
+(ert-deftest org-caldav-deletions-canceled-still-exported ()
+  "Org can export inactive timestamps too, which does not bring an event back."
+  (require 'ox-icalendar)
+  (let ((org-icalendar-with-timestamps t))
+    (org-caldav-deletions-test-dates
+      (org-caldav-deletions-test-cancel "m1" "EXDATE:20300101T100000")
+      (sync #'org-caldav-sync)
+      (let ((event (org-caldav-test-event "m1")))
+        (org-caldav-deletions-test-edit inbox "m1" "11:00\\]\n" "11:00]\nA note\n")
+        (dotimes (_ 2)
+          (sync #'org-caldav-sync)
+          (should-not org-caldav-sync-result)
+          (should (equal event (org-caldav-test-event "m1")))
+          (cl-incf org-caldav-test-ctag))
+        (org-caldav-deletions-test-cancel "m1")
+        (sync #'org-caldav-sync)
+        (should (string-search "\n<2030-01-01 Tue 10:00-11:00>\nA note" (org-caldav-test-text inbox))))
+      ;; Nor does it if the event is gone.
+      (let ((org-caldav-delete-org-entries 'deactivate))
+        (org-caldav-deletions-test-remove "m1")
+        (sync #'org-caldav-sync)
+        (org-caldav-deletions-test-edit inbox "m1" "A note" "Another note")
+        (dotimes (_ 2)
+          (should-not (member "GET" (cdr (sync #'org-caldav-sync))))
+          (should-not org-caldav-sync-result)
+          (should-not (org-caldav-test-event "m1"))
+          (should (eq 'gone (org-caldav-deletions-test-status (funcall state) "m1")))
+          (cl-incf org-caldav-test-ctag))
+        (org-caldav-deletions-test-edit
+         inbox "m1" "^\\[2030-01-01 Tue 10:00-11:00\\]" "<2030-01-01 Tue 10:00-11:00>")
+        (sync #'org-caldav-sync)
+        (should (org-caldav-test-event "m1"))))))
+
+(ert-deftest org-caldav-deletions-gone-own ()
+  "Only the timestamps that a sync made inactive become active again."
+  (org-caldav-deletions-test-dates
+    (let* ((org-caldav-delete-org-entries 'deactivate)
+           (uids '("x1" "x2" "x3"))
+           (with (org-caldav-deletions-test-insert
+                  inbox '("* Meeting\n[2029-12-31 Mon]\n@\n[2029-12-30 Sun]\nText\n"
+                          "* Meeting\n@\n[2029-12-30 Sun]\nText\n"
+                          "* Meeting @\n[2029-12-30 Sun]\nText\n"))))
+      (sync #'org-caldav-sync)
+      (let ((events (mapcar #'org-caldav-test-event uids)))
+        (apply #'org-caldav-deletions-test-remove uids)
+        (sync #'org-caldav-sync)
+        (should (equal (org-caldav-sync-summary) "org-caldav sync: 3 made inactive."))
+        (should (equal (org-caldav-deletions-test-entries inbox)
+                       (funcall with "[2030-01-01 Tue 10:00-11:00]")))
+        ;; The next export does not have the entries.
+        (org-caldav-deletions-test-edit inbox "m2" "Meeting 2" "Meeting two")
+        (sync #'org-caldav-sync)
+        (cl-mapc #'org-caldav-test-put uids events))
+      (dotimes (_ 2)
+        (should-not (member "DELETE" (cdr (sync #'org-caldav-sync))))
+        (should (equal (org-caldav-deletions-test-entries inbox)
+                       (funcall with "<2030-01-01 Tue 10:00-11:00>")))
+        (cl-incf org-caldav-test-ctag))
+      (should (cl-every #'org-caldav-test-event uids)))))
+
+(ert-deftest org-caldav-deletions-gone-before ()
+  "An older version made timestamps inactive without a note in the state."
+  (dolist (changes '(title-and-timestamp title-only))
+    (org-caldav-deletions-test-dates
+      (setq org-caldav-sync-changes-to-org changes)
+      (let ((org-caldav-delete-org-entries 'deactivate)
+            (with (org-caldav-deletions-test-insert
+                   inbox '("* Meeting\n[2029-12-31 Mon]\nMet at @\n" "* Meeting\n@\nText\n"))))
+        (org-caldav-deletions-test-put-series "a1")
+        (sync #'org-caldav-sync)
+        (let ((text (org-caldav-test-text inbox))
+              (events (mapcar (lambda (uid) (cons uid (org-caldav-test-event uid))) '("a1" "x1" "x2"))))
+          (org-caldav-deletions-test-remove "a1" "x1" "x2")
+          (sync #'org-caldav-sync)
+          (should (= 5 (org-caldav-test-count (org-caldav-test-text inbox) "\\[2030")))
+          (org-caldav--call-with-saved-state
+           (lambda ()
+             (dolist (event org-caldav-event-list)
+               (setcdr event (seq-take (cdr event) 5)))
+             (org-caldav-save-sync-state)))
+          (setq org-caldav-background--snapshots nil)
+          (pcase-dolist (`(,uid . ,event) events)
+            (org-caldav-test-put uid event))
+          (sync #'org-caldav-sync)
+          (should-not (string-search "<2029" (org-caldav-test-text inbox)))
+          ;; The import knows where its own timestamps are.
+          (should (string-search (substring text (string-search "* Event a1" text))
+                                 (org-caldav-test-text inbox)))
+          (unless (eq changes 'title-only)
+            (should (equal (org-caldav-deletions-test-entries inbox)
+                           (list (string-replace
+                                  ":END:\n" ":END:\n<2030-01-01 Tue 10:00-11:00>\n"
+                                  (car (funcall with "[2030-01-01 Tue 10:00-11:00]")))
+                                 (cadr (funcall with "<2030-01-01 Tue 10:00-11:00>"))))))
+          (cl-incf org-caldav-test-ctag)
+          (should-not (member "PUT" (cdr (sync #'org-caldav-sync)))))))))
 
 ;;; Several calendars
 

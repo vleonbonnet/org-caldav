@@ -290,6 +290,86 @@ is given, and returns the methods of the requests."
              (should (equal (org-caldav-zone-test-moved london 'london zone)
                             (org-caldav-test-text inbox))))))))))
 
+;;; Events without an instance
+
+(defconst org-caldav-zone-test-canceled
+  "DTSTART;TZID=America/Los_Angeles:20270112T100000 DURATION:PT30M RRULE:FREQ=WEEKLY;COUNT=2 EXDATE;TZID=America/Los_Angeles:20270112T100000,20270119T100000"
+  "Properties of a series whose instances are all canceled.")
+
+(ert-deftest org-caldav-zone-canceled ()
+  "The inactive timestamp of a canceled event also has the hours of this place."
+  (org-caldav-zone-test-both
+   (lambda (place)
+     (org-caldav-zone-test-after-sync place
+       (org-caldav-zone-test-put "none@x" org-caldav-zone-test-canceled)
+       (sync-in 'london)
+       (let ((hours "\n[2027-01-12 Tue 18:00-18:30]\n"))
+         (should (string-search hours (org-caldav-test-text inbox)))
+         (pcase-dolist (`(,zone . ,timestamp) '((los-angeles . "\n[2027-01-12 Tue 10:00-10:30]\n")
+                                                (london . "\n[2027-01-12 Tue 18:00-18:30]\n")))
+           (let ((text (string-replace hours timestamp (org-caldav-test-text inbox))))
+             (sync-in zone)
+             (should (string-search "4 with new timestamps" (org-caldav-sync-summary)))
+             (should (string-search timestamp (org-caldav-test-text inbox)))
+             (should (= (length text) (length (org-caldav-test-text inbox))))
+             (setq hours timestamp)
+             (should-not (member "REPORT" (sync-in zone)))
+             (should-not org-caldav-sync-result))))
+       ;; The user brings it into the agenda, until the next correction.
+       (org-caldav-deletions-test-edit inbox "none@x" "^\\[.*\\]$" "<2027-01-12 Tue 18:00-18:30>")
+       (sync-in 'london)
+       (should (string-search "\n<2027-01-12 Tue 18:00-18:30>\n" (org-caldav-test-text inbox)))
+       (sync-in 'los-angeles)
+       (should (string-search "\n[2027-01-12 Tue 10:00-10:30]\n" (org-caldav-test-text inbox)))))))
+
+(ert-deftest org-caldav-zone-canceled-before ()
+  "Entries from before canceled events were known are corrected once."
+  (org-caldav-zone-test-both
+   (lambda (place)
+     (org-caldav-zone-test-after-sync place
+       (org-caldav-zone-test-put "none@x" org-caldav-zone-test-canceled)
+       (sync-in 'utc)
+       (let ((text (org-caldav-test-text inbox))
+             (uids '("none@x" "winter@x")))
+         ;; What the former version wrote, and a meeting that the user hid.
+         (org-caldav-deletions-test-edit inbox "none@x" "^\\[.*\\]$" "<2027-01-12 Tue 18:00-18:30>")
+         (org-caldav-deletions-test-edit inbox "winter@x" "^<.*>$" "[2027-01-12 Tue 18:00-18:30]")
+         (let ((hidden (string-replace "\n<2027-01-12 Tue 18:00-18:30>\n" "\n[2027-01-12 Tue 18:00-18:30]\n" text)))
+           (org-caldav--call-with-saved-state
+            (lambda ()
+              (setcar (car org-caldav-previous-zone) 2)
+              (dolist (uid uids)
+                (let ((event (assoc uid org-caldav-event-list)))
+                  (setcdr event (append (list (org-caldav-generate-md5-for-org-entry uid))
+                                        (seq-subseq event 2 6)))))
+              (org-caldav-save-sync-state)))
+           (setq org-caldav-background--snapshots nil)
+           (sync-in 'utc)
+           (should (equal (org-caldav-sync-summary) "org-caldav sync: 1 with new timestamps."))
+           (should (equal hidden (org-caldav-test-text inbox)))
+           (should (equal '("[2027-01-12 Tue 18:00-18:30]" nil)
+                          (mapcar (lambda (uid) (org-caldav-event-inactive (assoc uid (funcall state))))
+                                  uids)))
+           (should-not (member "REPORT" (sync-in 'utc)))
+           (should-not org-caldav-sync-result)
+           ;; Another Emacs corrected the file first.
+           (org-caldav--call-with-saved-state
+            (lambda ()
+              (setcar (car org-caldav-previous-zone) 2)
+              (org-caldav-event-set-inactive (assoc "none@x" org-caldav-event-list) nil)
+              (org-caldav-save-sync-state)))
+           (setq org-caldav-background--snapshots nil)
+           (sync-in 'utc)
+           (should-not org-caldav-sync-result)
+           (sync-in 'los-angeles)
+           (should (string-search "\n[2027-01-12 Tue 10:00-10:30]\n" (org-caldav-test-text inbox)))
+           (sync-in 'utc)
+           (should (equal hidden (org-caldav-test-text inbox)))))
+       ;; An instance is back.
+       (org-caldav-zone-test-put "none@x" (string-replace ",20270119T100000" "" org-caldav-zone-test-canceled))
+       (sync-in 'utc)
+       (should (string-search "\n\n<2027-01-19 Tue 18:00-18:30>\n" (org-caldav-test-text inbox)))))))
+
 ;;; Events without an answer
 
 (ert-deftest org-caldav-zone-without-multiget ()
