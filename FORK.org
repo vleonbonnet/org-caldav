@@ -1,0 +1,91 @@
+#+TITLE: What this fork adds to org-caldav
+#+OPTIONS: ^:nil
+
+This is a fork of [[https://github.com/dengste/org-caldav][org-caldav]], on the branch =feat/attendee-properties=.  The [[file:doc/org-caldav.org][manual]] describes the rest, and also the background sync.
+
+Fixes are always on.  A behavior that not every user wants has an option, whose default is the behavior of upstream.
+
+#+begin_src elisp
+  (use-package org-caldav
+    :ensure (:host github :repo "vleonbonnet/org-caldav" :branch "feat/attendee-properties"))
+#+end_src
+
+* What a sync may delete
+
+A sync compares the events in the calendar, the entries in Org, and the saved state of the last sync.  An event that is in the state and missing on one side counts as deleted there, and the sync deletes it on the other side.  Anything that makes a side incomplete therefore looks like a deletion.  In one case, a wrong form of a path in Org's list of ID locations made a sync delete 21 events that were all still in Org.
+
+These options delete without asking, within limits:
+
+#+begin_src elisp
+  (setq org-caldav-delete-calendar-entries 'always
+        org-caldav-delete-org-entries 'always
+        org-caldav-max-deletions 3
+        org-caldav-verify-org-deletions t)
+#+end_src
+
+** A limit for each sync
+
+~org-caldav-max-deletions~ is the number of events that a sync may delete from the calendar, and the number of entries that it may delete from Org.  A sync that finds more on either side stops before it changes anything.  Its warning names the first five events.  The saved state stays as it was, so the next sync compares everything again and works once the events are back.  Only replies to invitations can already be sent, by a sync in the foreground.
+
+If the deletions are right, use =M-x org-caldav-sync-allow-deletions=.  It lifts the limit on both sides for one sync, in the background or in the foreground.  A sync in progress ends first, because it would still have the limit.
+
+- The limit counts the events of one calendar.  An entry of ~org-caldav-calendars~ can have its own, with the key =:caldav-max-deletions=.
+- It also holds when ~org-caldav-delete-calendar-entries~ or ~org-caldav-delete-org-entries~ is =ask=.  With =never=, nothing is deleted and nothing is counted.
+- ~org-caldav-delete-everything~ has no limit.  It asks before it empties the calendar.
+
+A server can also list an event and then answer that it does not have it.  The sync learns this only while it imports events.  If this would delete too many entries, the entries stay, the sync goes on with a warning, and the next sync asks for these events again.
+
+** Entries that are still in Org
+
+An event normally leaves the calendar when Org no longer exports its entry.  This also happens to an entry that lost its timestamp, and to one that Org cannot read, for example because of a line between the heading and its property drawer.
+
+With ~org-caldav-verify-org-deletions~, the sync first searches the text of the synced files for the ID of the event.  The event stays in the calendar as long as its ID is there.  To delete the event, delete the entry with its ID.
+
+=M-x org-caldav-audit-saved-state= does the same search for the events that the saved state marks as deleted in Org, and corrects the marks.  It does not contact the server.  A sync ignores these marks and finds deletions anew, so the command is only useful to inspect the state.
+
+** Entries with children
+
+When an event is gone from the calendar, its entry in Org stays if it has children, such as notes of a meeting.  Upstream deletes the entry alone, and its children then belong to the entry before it.  A warning names each such entry once in a session.  Delete the entry yourself if you do not need it.
+
+** Events that changed without an entry
+
+An event can change in the calendar after its entry was deleted from Org.  With the sync direction =cal->org=, each sync then reported an error for it.  Such an event now counts as deleted in Org.  If only the drawer of the entry is broken, the sync still reports the error, and imports the change once the drawer is repaired.
+
+* Descriptions
+
+~org-caldav-description-function~ is called with the description of each event from the calendar, and returns the text to insert in Org.  Use it to remove what a meeting service adds to every invitation, or to convert HTML.  If the function fails, that event is reported and the others are imported.
+
+* Meetings with attendees
+
+An imported event gets the properties =ORGANIZER=, =REQ_PARTICIPANTS=, =OPT_PARTICIPANTS=, =RRULE=, =PARTICIPATION_TYPE= and =REPLY=, and the property =ICAL_EVENT=.  An entry with =ICAL_EVENT= is never exported, so a change to it in Org does not reach the calendar.
+
+=REPLY= is the exception.  Set it to =Accepted=, =Declined= or =Tentative=, and the next sync sends the answer to the server.  ~org-caldav-my-email~ says which attendee you are.  By default it is the address in ~org-caldav-calendar-id~.
+
+An event with =ICAL_EVENT= that is deleted in the calendar keeps its entry in Org.
+
+* Recurring events
+
+- An event with moved or canceled instances gets one timestamp for each instance up to the last change, and a repeater after it.
+- An event with =COUNT= or =UNTIL= gets one timestamp for each instance.
+- When a series is split with "this and following events", the new series becomes a child of the entry of the old one.
+
+* A sync that leaves Emacs usable
+
+With ~org-caldav-background~, =curl= sends the requests and a second Emacs exports a copy of the Org files.  Your Emacs only applies the changes, once it is idle, and undoes them if you start typing.  A sync that waited for the server stopped Emacs for 1 to 12 seconds, often just as the user came back to it.
+
+These times are how long Emacs was busy, on one Mac with several hundred events:
+
+| Sync                      | Foreground | Background     |
+|---------------------------+------------+----------------|
+| Nothing changed           | 1.25 s     | 0.001 s        |
+| After an edit of the file | 4.76 s     | 0.06 to 0.09 s |
+
+~org-caldav-debug-buffer~ lists each pause of more than 20 ms.
+
+* A server that does not answer
+
+A request without an answer ends the sync after ~org-caldav-request-timeout~ seconds.  Upstream waits forever, with the keyboard blocked.  An event that Org cannot take is reported, and the sync goes on with the others.
+
+* Emacs 31
+
+Emacs 31 has a new iCalendar parser.  =org-caldav-ical.el= uses it when it is there, and the functions of =icalendar.el= otherwise.
