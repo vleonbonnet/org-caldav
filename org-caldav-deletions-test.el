@@ -370,5 +370,35 @@ In BODY, the function `sync' runs the command it is given, and returns
       (org-caldav-test-sync)
       (should (equal (org-caldav-deletions-test-headings inbox) '("Calendar" "Moved" "Notes"))))))
 
+;;; Entries that are still in Org
+
+(ert-deftest org-caldav-deletions-verify ()
+  "An event stays in the calendar as long as its ID is in Org, if asked for."
+  (dolist (org-caldav-verify-org-deletions '(nil t))
+    (org-caldav-test-with-calendar (org-caldav-deletions-test-meetings 4)
+      (org-caldav-deletions-test-put "a@x" "First")
+      (org-caldav-test-sync)
+      (with-current-buffer inbox
+        ;; Not exported, for lack of a timestamp.
+        (goto-char (point-min))
+        (search-forward "<2030-01-01 Tue 10:00-11:00>")
+        (replace-match "Later")
+        ;; Not found, for lack of a drawer right below the heading.
+        (search-forward "* Meeting 2\n")
+        (insert "A note\n")
+        (search-forward "* First\n")
+        (insert "A note\n")
+        ;; Only as text.
+        (search-backward "* Meeting 3\n")
+        (delete-region (point) (org-entry-end-position))
+        (insert "* Meeting 3 was m3\n")
+        ;; Narrowing hides nothing.
+        (narrow-to-region (point) (line-end-position)))
+      (org-caldav-test-sync)
+      (should (equal (seq-filter #'org-caldav-test-event '("a@x" "m1" "m2" "m3" "m4"))
+                     (if org-caldav-verify-org-deletions
+                         '("a@x" "m1" "m2" "m4")
+                       '("m4")))))))
+
 (provide 'org-caldav-deletions-test)
 ;;; org-caldav-deletions-test.el ends here

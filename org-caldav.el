@@ -245,6 +245,17 @@ The limit applies to each calendar of `org-caldav-calendars', and also
 to deletions that you would be asked about."
   :type '(choice (const :tag "No limit" nil) natnum))
 
+(defcustom org-caldav-verify-org-deletions nil
+  "Whether an event stays in the calendar while Org files have its ID.
+Normally, an event is deleted from the calendar once Org does not
+export its entry anymore.  This also happens if the entry lost its
+timestamp, or if Org does not find the property drawer because it is
+not right below the heading.
+
+If non-nil, the sync first searches the text of the synced files for
+the ID, and deletes the event only if it is in none of them."
+  :type 'boolean)
+
 (defcustom org-caldav-skip-conditions nil
   "Conditions for skipping entries during icalendar export.
 This must be a list of conditions, which are described in the
@@ -1142,14 +1153,21 @@ Are you really sure? ")))
 			   (when marker
 			     (prog1 (org-entry-get marker "ICAL_EVENT")
 			       (when (markerp marker) (set-marker marker nil)))))))
-	(if imported
-	    (progn
-	      (org-caldav-debug-print
-	       1 (format "Cal UID %s: Imported, keeping" (car cur)))
-	      (org-caldav-event-set-status cur 'synced))
+	(cond
+	 (imported
+	  (org-caldav-debug-print
+	   1 (format "Cal UID %s: Imported, keeping" (car cur)))
+	  (org-caldav-event-set-status cur 'synced))
+	 ((and org-caldav-verify-org-deletions
+	       (org-caldav--id-in-files-p (car cur)))
+	  (org-caldav-debug-print
+	   1 (format "Cal UID %s: Not exported, but its ID is in Org, keeping"
+		     (car cur)))
+	  (org-caldav-event-set-status cur 'synced))
+	 (t
 	  (org-caldav-debug-print
 	   1 (format "Cal UID %s: Deleted in Org" (car cur)))
-	  (org-caldav-event-set-status cur 'deleted-in-org))))))
+	  (org-caldav-event-set-status cur 'deleted-in-org)))))))
 
 (defun org-caldav-update-eventdb-from-cal ()
   "Update event database from calendar."
@@ -1380,6 +1398,20 @@ Are you sure you want to sync? "
   "Return the buffer that visits the Org FILE, after visiting it if needed."
   (or (org-find-base-buffer-visiting file)
       (find-file-noselect file)))
+
+(defun org-caldav--id-in-files-p (uid)
+  "Return non-nil if the text of a synced Org file has the ID UID.
+This also finds an ID that Org does not, for example in a property
+drawer that is not right below its heading."
+  (let ((case-fold-search t)
+	(regexp (format "^[ \t]*:ID:[ \t]+%s[ \t]*$" (regexp-quote uid))))
+    (cl-some (lambda (file)
+	       (when (file-exists-p file)
+		 (with-current-buffer (org-caldav--org-buffer file)
+		   (org-with-wide-buffer
+		    (goto-char (point-min))
+		    (re-search-forward regexp nil t)))))
+	     (org-caldav--org-files))))
 
 (defun org-caldav--entries ()
   "Return the value of `org-caldav--read-entries' for the current sync."
