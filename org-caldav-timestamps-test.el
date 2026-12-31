@@ -533,6 +533,66 @@ of the first one."
       (should (equal (own "31 1 2027" 31 '(FREQ "MONTHLY"))
                      '("<2027-01-31 Sun 09:00-10:00 +1m>"))))))
 
+;;; Canceled and moved instances
+
+(ert-deftest org-caldav-timestamps-moved-from-elsewhere ()
+  "A moved instance has its new date, also if the rule does not have the old one."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (let ((moved (lambda (from to)
+                   (format "RECURRENCE-ID;TZID=America/Los_Angeles:%sT090000 DTSTART;TZID=America/Los_Angeles:%sT150000 DURATION:PT1H"
+                           from to)))
+          (series "DTSTART;TZID=America/Los_Angeles:20270105T090000 DURATION:PT30M RRULE:FREQ=WEEKLY"))
+      ;; Before the end of the series, after it, and before its start.
+      (should (equal (org-caldav-timestamps-test-import
+                      (concat series ";COUNT=2") (funcall moved "20270107" "20270108")
+                      (funcall moved "20270209" "20270210") (funcall moved "20261229" "20261230"))
+                     '("2026-12-30 Wed 15:00-16:00" "2027-01-05 Tue 09:00-09:30"
+                       "2027-01-08 Fri 15:00-16:00" "2027-01-12 Tue 09:00-09:30"
+                       "2027-02-10 Wed 15:00-16:00")))
+      (should (equal (org-caldav-timestamps-test-import
+                      (concat series ";UNTIL=20270113T075959Z") (funcall moved "20270119" "20270120"))
+                     '("2027-01-05 Tue 09:00-09:30" "2027-01-12 Tue 09:00-09:30"
+                       "2027-01-20 Wed 15:00-16:00")))
+      ;; It does not stop a repeater.
+      (should (equal (org-caldav-timestamps-test-import series (funcall moved "20270121" "20270122"))
+                     '("2027-01-05 Tue 09:00-09:30 +1w" "2027-01-22 Fri 15:00-16:00")))
+      ;; All others are canceled.
+      (should (equal (org-caldav-timestamps-test-import
+                      (concat series ";COUNT=1 EXDATE;TZID=America/Los_Angeles:20270105T090000")
+                      (funcall moved "20270107" "20270108"))
+                     '("2027-01-08 Fri 15:00-16:00")))
+      ;; Without a rule, and with one that gives only the first instance.
+      (should (equal (org-caldav-timestamps-test-import
+                      "DTSTART;TZID=America/Los_Angeles:20270105T090000 DURATION:PT30M"
+                      (funcall moved "20270105" "20270106") (funcall moved "20270107" "20270108"))
+                     '("2027-01-06 Wed 15:00-16:00" "2027-01-08 Fri 15:00-16:00")))
+      (should (equal (org-caldav-timestamps-test-import
+                      "DTSTART;TZID=America/Los_Angeles:20270105T090000 DURATION:PT30M RRULE:FREQ=HOURLY;INTERVAL=2"
+                      (funcall moved "20270105" "20270106"))
+                     '("2027-01-05 Tue 09:00-09:30 +2h" "2027-01-06 Wed 15:00-16:00"))))
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;VALUE=DATE:20270105 DTEND;VALUE=DATE:20270106 RRULE:FREQ=WEEKLY;COUNT=1"
+                    "RECURRENCE-ID;VALUE=DATE:20270107 DTSTART;VALUE=DATE:20270108 DTEND;VALUE=DATE:20270110")
+                   '("2027-01-05 Tue" "2027-01-08 Fri>--<2027-01-09 Sat")))
+    ;; An entry that comes from Org keeps its repeater.
+    (should (equal (org-caldav--event-timestamps
+                    '((start-d . "31 1 2027") (end-d . "31 1 2027") (rrule-props (FREQ "MONTHLY")))
+                    '(((start-d . "4 2 2027") (end-d . "4 2 2027") (recurrence-id . "20270203")))
+                    nil t)
+                   '("<2027-01-31 Sun +1m>" "<2027-02-04 Thu>")))))
+
+(ert-deftest org-caldav-timestamps-instances-without-series ()
+  "Someone invited to single instances of a series does not get the series."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (cl-flet ((instance (from to)
+                (format "RECURRENCE-ID;TZID=America/Los_Angeles:%sT090000 DTSTART;TZID=America/Los_Angeles:%sT090000 DURATION:PT30M"
+                        from to)))
+      (should (equal (org-caldav-timestamps-test-import (instance "20270105" "20270106"))
+                     '("2027-01-06 Wed 09:00-09:30")))
+      (should (equal (org-caldav-timestamps-test-import
+                      (instance "20270112" "20270113") (instance "20270105" "20270105"))
+                     '("2027-01-05 Tue 09:00-09:30" "2027-01-13 Wed 09:00-09:30"))))))
+
 ;;; Several repeaters in one entry
 
 (ert-deftest org-caldav-timestamps-agenda ()

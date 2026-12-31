@@ -3840,6 +3840,9 @@ end needs one timestamp with a repeater."
 EXCEPTIONS are its moved instances, and EXDATES the dates of the canceled
 ones.  All are as from `org-caldav-convert-event-or-todo--from-buffer'.
 
+A moved instance counts even if the rule of EVENT does not have it, as
+after a change of the rule.
+
 An event that repeats until some time gets one timestamp for each
 instance.  One without an end gets a repeater, or several, such as one
 for each weekday.  Before its repeater, each weekday has a timestamp for
@@ -3870,6 +3873,8 @@ it repeats, so only EXCEPTIONS and EXDATES count."
 			    (mapcar (lambda (date) (list (org-caldav--ical-day date)))
 				    exdates)))
 	   (cycle rule)
+	   (day (lambda (instance) (alist-get 'day instance)))
+	   (itself (list (cons (cons 'day (org-caldav--first-day event)) event)))
 	   timestamps instances repeaters)
       (when (org-caldav--rrule-interval rule)
 	(if bounded
@@ -3878,7 +3883,7 @@ it repeats, so only EXCEPTIONS and EXDATES count."
 		   (lambda (instance)
 		     (cond (until-time
 			    (not (time-less-p until-time (alist-get 'time instance))))
-			   (until (<= (alist-get 'day instance) until-day))
+			   (until (<= (funcall day instance) until-day))
 			   (t t)))
 		   (org-caldav--series event until-day)))
 	  (let* ((first (org-caldav--first-day event))
@@ -3903,27 +3908,36 @@ it repeats, so only EXCEPTIONS and EXDATES count."
 			   event (org-caldav--after-interval last interval))
 			  interval
 			  (lambda (instance)
-			    (let ((day (alist-get 'day instance)))
+			    (let ((day (funcall day instance)))
 			      (and (not (assq day changes))
 				   (funcall repeater-p day)))))))
 	      (setq instances (car split)
 		    repeaters (cdr split))))))
-      (dolist (instance instances)
-	(let ((change (assq (alist-get 'day instance) changes)))
-	  ;; A canceled instance has no event.
-	  (when (or (null change) (cdr change))
-	    (let-alist (or (cdr change) instance)
-	      (push (org-caldav-create-time-range
-		     .start-d .start-t .end-d .end-t
-		     (and (eq instance (car instances)) (alist-get 'e-type event))
-		     (and (memq instance repeaters) cycle))
-		    timestamps)))))
+      (setq instances
+	    (cond (.recurrence-id nil)
+		  ;; Its instances are not days, so the changes tell nothing
+		  ;; about them.  Months and minutes have the same letter.
+		  ((and rule (null (org-caldav--rrule-interval rule)))
+		   (unless (member (cadr (assq 'FREQ rule)) '("MINUTELY" "SECONDLY"))
+		     (setq repeaters itself))
+		   itself)
+		  (t (seq-remove (lambda (instance) (assq (funcall day instance) changes))
+				 (or instances itself)))))
+      (setq instances
+	    (append instances
+		    (mapcar (pcase-lambda (`(,day . ,exception)) `((day . ,day) ,@exception))
+			    (seq-filter #'cdr changes))))
+      (dolist (instance (sort instances (lambda (a b) (< (funcall day a) (funcall day b)))))
+	(let-alist instance
+	  (push (org-caldav-create-time-range
+		 .start-d .start-t .end-d .end-t
+		 (unless timestamps (alist-get 'e-type event))
+		 (and (memq instance repeaters) cycle))
+		timestamps)))
       (or (nreverse timestamps)
 	  (list (org-caldav-create-time-range
 		 .start-d .start-t .end-d .end-t .e-type
-		 ;; Months and minutes have the same letter.
-		 (unless (member (cadr (assq 'FREQ rule)) '("MINUTELY" "SECONDLY"))
-		   rule)))))))
+		 (and repeaters rule)))))))
 
 (defun org-caldav--replace-bare-timestamps (indent timestamps)
   "Replace the contiguous bare-timestamp block at point with TIMESTAMPS.
@@ -3953,7 +3967,7 @@ caller's intent is to fully replace the block."
     (insert indent ts "\n"))
   (org-caldav--ensure-blank-line-before-timestamp))
 
-(defconst org-caldav--timestamps-version 2
+(defconst org-caldav--timestamps-version 3
   "Number that grows when `org-caldav--event-timestamps' gives other results.
 The next sync then corrects the timestamps of all imported events.")
 
@@ -4447,7 +4461,9 @@ Returns a plist (:master ALIST :exceptions LIST :exdates LIST).
 alists for VEVENT instances with RECURRENCE-ID (modified single
 instances).  :exdates is a list of cancelled-instance date strings.
 These dates are in the time zone of the main event, as YYYYMMDD.
-When there are no exceptions or exdates those keys are nil."
+When there are no exceptions or exdates those keys are nil.
+
+Without a main event, :master is one of the exceptions."
   (let ((decoded (decode-coding-region (point-min) (point-max) 'utf-8 t)))
     (erase-buffer)
     (set-buffer-multibyte t)
@@ -4460,7 +4476,7 @@ When there are no exceptions or exdates those keys are nil."
          (all-elements (if is-todo
                            (org-caldav--icalendar--all-todos ical-list)
                          (org-caldav-ical-events ical-list)))
-         master-element master-zone exceptions-elements exdates)
+         master-element master-zone exceptions-elements exdates recurrence-id)
     ;; Classify VEVENTs: master (no RECURRENCE-ID) vs exception.
     (dolist (e all-elements)
       (if (org-caldav-ical-property e 'RECURRENCE-ID)
@@ -4472,6 +4488,13 @@ When there are no exceptions or exdates those keys are nil."
     (setq master-zone
           (plist-get (org-caldav--event-date-plist master-element 'DTSTART zone-map)
                      'zone))
+    (setq recurrence-id
+          (lambda (e)
+            (org-caldav-ical-date-in-zone
+             (org-caldav-ical-property e 'RECURRENCE-ID)
+             (org-caldav-ical-zone
+              (org-caldav-ical-attributes e 'RECURRENCE-ID) zone-map)
+             master-zone)))
     ;; Extract EXDATE from master (may be comma-separated or multiple props).
     (pcase-dolist (`(,name ,params ,value) (nth 2 master-element))
       (when (eq name 'EXDATE)
@@ -4485,16 +4508,14 @@ When there are no exceptions or exdates those keys are nil."
               is-todo zone-map master-element)))
           (exception-alists
            (mapcar (lambda (e)
-                     (let ((alist (org-caldav-convert-event-or-todo--from-element
-                                   is-todo zone-map e))
-                           (recurrence-id
-                            (org-caldav-ical-date-in-zone
-                             (org-caldav-ical-property e 'RECURRENCE-ID)
-                             (org-caldav-ical-zone
-                              (org-caldav-ical-attributes e 'RECURRENCE-ID) zone-map)
-                             master-zone)))
-                       (append alist `((recurrence-id . ,recurrence-id)))))
+                     (append (org-caldav-convert-event-or-todo--from-element
+                              is-todo zone-map e)
+                             `((recurrence-id . ,(funcall recurrence-id e)))))
                    (nreverse exceptions-elements))))
+      (when (and master-element
+                 (org-caldav-ical-property master-element 'RECURRENCE-ID))
+        (setf (alist-get 'recurrence-id master-alist)
+              (funcall recurrence-id master-element)))
       (list :master master-alist
             :exceptions exception-alists
             :exdates (nreverse exdates)))))

@@ -84,6 +84,12 @@ An imported event gets the properties =ORGANIZER=, =REQ_PARTICIPANTS=, =OPT_PART
 - The start of an event is always its first instance, even on a day that its rule leaves out.
 - When a series is split with "this and following events", the new series becomes a child of the entry of the old one.
 
+** Canceled and moved instances
+
+- A canceled instance has no timestamp.
+- A moved instance has a timestamp with its new date.  This also holds if the rule of the event does not have its old date, as after a change of the rule.
+- If you are invited to some instances of a series, and not to the series, the entry has a timestamp for each of them.
+
 ** Hours of an instance
 
 An instance starts at the same hour as the event in the time zone of the event, and lasts as long.  Its local hours can move, because clocks do not change on the same day everywhere.  A meeting at 16:00 in London is at 08:00 in Los Angeles, and at 09:00 for two or three weeks in March and one in autumn.
@@ -109,7 +115,7 @@ These parts of an event are not imported: =RDATE=, a second =RRULE=, and the hou
 
 A timestamp in Org has no time zone.  An imported event has the hours of the place where the sync imported it, and these are wrong after a journey.
 
-The saved state therefore records the time zone of these hours.  The first sync in another time zone gets all imported events from the server and corrects their timestamps.  So does the first sync with a state that has no such record yet, and the first one of each year, because the timestamps of a series without an end count until the end of next year.
+The saved state therefore records the time zone of these hours.  The first sync in another time zone gets all imported events from the server and corrects their timestamps.  So does the first sync with a state that has no such record yet or that an older version of this fork saved, and the first one of each year, because the timestamps of a series without an end count until the end of next year.
 
 This sync changes nothing but the timestamps between the drawers of an entry and its text:
 
