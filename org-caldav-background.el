@@ -95,7 +95,8 @@
   "Alist from events URL to what the last sync of the calendar left.
 Each value is a plist with these keys:
   :ctag, :etags  The calendar's tag, and the list of its events.
-  :key, :ics     What the export depended on, and its result.
+  :key, :ics     What the export depended on, and its result, or nil if
+                 the next sync has to export again.
   :state         Modification time of the sync state on disk.
   :complete      Non-nil if nothing was left to do.")
 
@@ -922,7 +923,8 @@ Write nothing outside of DIRECTORY."
   (let* ((key (org-caldav-background--current-key))
          (snapshot (cdr (assoc (org-caldav-events-url)
                                org-caldav-background--snapshots)))
-         (same (equal key (plist-get snapshot :key))))
+         (same (and (plist-get snapshot :ics)
+                    (equal key (plist-get snapshot :key)))))
     (setf (org-caldav-background--key run) key
           (org-caldav-background--ready run) nil
           (org-caldav-background--exported run)
@@ -1165,6 +1167,12 @@ arguments URL, METHOD, DATA and HEADERS are those of
         (org-caldav-background--outdated run) nil
         (org-caldav-background--results run)
         (append org-caldav-sync-result (org-caldav-background--results run)))
+  ;; The export still has the entries that this sync deleted from Org.
+  (when (cl-some (lambda (result)
+                   (and (eq (nth 3 result) 'removed-from-org)
+                        (gethash (nth 1 result) (org-caldav--entries))))
+                 org-caldav-sync-result)
+    (setf (org-caldav-background--exported run) nil))
   (org-caldav-background--save-state run))
 
 (defun org-caldav-background--save-state (run)

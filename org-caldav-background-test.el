@@ -260,6 +260,20 @@ sync state on disk."
     (should-not (string-match-p "Meeting moved" (org-caldav-test-text inbox)))
     (should-not (assoc "one" (funcall state)))))
 
+(ert-deftest org-caldav-background-after-deletion ()
+  "The syncs after one that deleted an entry from Org still work."
+  (org-caldav-test-with-calendar
+      (concat org-caldav-test-meeting "* Other\n:PROPERTIES:\n:ID: two\n:END:\n<2030-01-02 Wed 10:00>\n")
+    (org-caldav-test-sync)
+    (remhash "one" org-caldav-test-events)
+    (cl-incf org-caldav-test-ctag)
+    (org-caldav-test-sync)
+    (should-not (string-match-p "Meeting" (org-caldav-test-text inbox)))
+    (org-caldav-test-put "a@x" (org-caldav-test-ics "a@x" "First"))
+    (org-caldav-test-sync)
+    (should (string-match-p "First" (org-caldav-test-text inbox)))
+    (should (equal (org-caldav-test-sync) org-caldav-test-nothing-changed))))
+
 (ert-deftest org-caldav-background-org-changes-meanwhile ()
   "An edit during the sync is neither lost nor left out."
   (org-caldav-test-with-calendar org-caldav-test-meeting
