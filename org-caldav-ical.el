@@ -16,7 +16,10 @@
 (require 'icalendar-recur nil t)
 
 (defvar icalendar-param-types)
-(declare-function icalendar-parse "icalendar-parser" (&optional buffer))
+(declare-function icalendar-contains-vcalendar-p "icalendar-parser" (&optional buffer))
+(declare-function icalendar-init-error-buffer "icalendar" (&optional err-buffer))
+(declare-function icalendar-parse-component "icalendar-parser" (limit))
+(declare-function icalendar-unfolded-p "icalendar-parser" (&optional buffer))
 (declare-function icalendar-component-node-p "icalendar-ast" (node))
 (declare-function icalendar-ast-node-type "icalendar-ast" (node))
 (declare-function icalendar-ast-node-value "icalendar-ast" (node))
@@ -81,9 +84,19 @@ That of a VTIMEZONE has its text in the property `:org-caldav-text'."
 (defun org-caldav-ical-read ()
   "Parse the current buffer, retaining raw values for Org conversion."
   (if (fboundp 'icalendar-parse)
-      (let ((node (icalendar-parse)))
-        (unless node (error "Cannot parse iCalendar data"))
-        (list (org-caldav-ical--component node)))
+      (with-current-buffer (if (icalendar-unfolded-p)
+                               (current-buffer)
+                             (icalendar-unfolded-buffer-from-buffer (current-buffer)))
+        (icalendar-init-error-buffer)
+        (run-hooks 'icalendar-pre-parsing-hook)
+        (save-excursion
+          (goto-char (or (icalendar-contains-vcalendar-p)
+                         (error "Cannot parse iCalendar data")))
+          ;; `icalendar-parse' also finds the offset from UTC of each time,
+          ;; which can take 0.1 s.  `org-caldav-ical-encode' does this.
+          (list (org-caldav-ical--component
+                 (or (icalendar-parse-component (point-max))
+                     (error "Cannot parse iCalendar data"))))))
     ;; Compatibility only: this API is not deprecated before Emacs 31.
     (with-no-warnings (icalendar--read-element nil nil))))
 

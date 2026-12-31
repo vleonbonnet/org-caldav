@@ -97,6 +97,21 @@
             (should (equal (alist-get key (plist-get modern :master))
                            (alist-get key (plist-get legacy :master))))))))))
 
+(ert-deftest org-caldav-ical-without-offsets ()
+  "The parser does not find the offset of each time, which is slow."
+  (skip-unless (fboundp 'icalendar-recur-tz-set-zones-in))
+  (cl-letf (((symbol-function 'icalendar-recur-tz-set-zones-in)
+             (lambda (&rest _) (error "Slow"))))
+    (let ((result (org-caldav-ical-test--convert
+                   (concat "BEGIN:VEVENT\nUID:zone\nDTSTAMP:20261007T090000Z\n"
+                           "DTSTART;TZID=Test/Zone:20261007T090000\nSUMMARY:Zone\nEND:VEVENT\n")
+                   nil
+                   (concat "BEGIN:VTIMEZONE\nTZID:Test/Zone\nBEGIN:STANDARD\n"
+                           "DTSTART:19700101T000000\nTZOFFSETFROM:+0200\nTZOFFSETTO:+0200\n"
+                           "END:STANDARD\nEND:VTIMEZONE\n"))))
+      (should (equal (format-time-string "%H:%M" (encode-time 0 0 7 7 10 2026 t))
+                     (alist-get 'start-t (plist-get result :master)))))))
+
 (ert-deftest org-caldav-ical-folded-utf8-text ()
   (let ((result (org-caldav-ical-test--convert
                  (concat "BEGIN:VEVENT\nUID:folded\nDTSTAMP:20261007T090000Z\n"
