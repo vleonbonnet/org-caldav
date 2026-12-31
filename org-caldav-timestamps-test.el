@@ -138,20 +138,22 @@ EVENT is as for `org-caldav-timestamps-test-ics', without the UID."
 
 (defun org-caldav-timestamps-test-hours (timestamps)
   "Return the instances that TIMESTAMPS give until the end of next year.
-Each is a date with an hour.  The last of TIMESTAMPS repeats each week."
-  (should (string-suffix-p " +1w" (car (last timestamps))))
+Each is a date with an hour.  Repeaters must be for each week."
   (let ((end (format "%d-" (org-caldav-timestamps-test-year 2)))
-        (instances (mapcar (lambda (timestamp) (concat (substring timestamp 0 11)
-                                                       (substring timestamp 15 20)))
-                           timestamps)))
-    (while (string< (car (last instances)) end)
-      (pcase-let ((`(,_ ,minute ,hour ,day ,month ,year . ,_)
-                   (parse-time-string (car (last instances)))))
-        (setq instances
-              (append instances
-                      (list (format-time-string
-                             "%F %H:%M" (encode-time 0 minute hour (+ 7 day) month year)))))))
-    (butlast instances)))
+        instances)
+    (dolist (timestamp timestamps)
+      (let ((instance (concat (substring timestamp 0 11) (substring timestamp 15 20)))
+            (repeats (string-suffix-p " +1w" timestamp)))
+        (should (or repeats (not (string-search "+" timestamp))))
+        (while (and instance (string< instance end))
+          (push instance instances)
+          (setq instance
+                (when repeats
+                  (pcase-let ((`(,_ ,minute ,hour ,day ,month ,year . ,_)
+                               (parse-time-string instance)))
+                    (format-time-string
+                     "%F %H:%M" (encode-time 0 minute hour (+ 7 day) month year))))))))
+    (sort instances #'string<)))
 
 (ert-deftest org-caldav-timestamps-other-zone-repeater ()
   "Until the end of next year, a series without an end has the right hours."
@@ -295,16 +297,11 @@ Each is a date with an hour.  The last of TIMESTAMPS repeats each week."
     ;; A repeater of months would be on another day of the week.
     (let* ((year (org-caldav-timestamps-test-year 1))
            (timestamps (org-caldav-timestamps-test-import
-                        (let ((day (org-caldav--month-date
-                                    (calendar-absolute-from-gregorian (list 1 1 year)) 0
-                                    '((FREQ "MONTHLY") (BYDAY "3FR")))))
-                          (format "DTSTART;TZID=America/Los_Angeles:%d01%02dT080000 DURATION:PT1H RRULE:FREQ=MONTHLY;BYDAY=3FR"
-                                  year (calendar-extract-day
-                                        (calendar-gregorian-from-absolute day)))))))
+                        (format "DTSTART;TZID=America/Los_Angeles:%d01%02dT080000 DURATION:PT1H RRULE:FREQ=MONTHLY;BYDAY=3FR"
+                                year (calendar-extract-day (calendar-nth-named-day 3 5 1 year))))))
       (should (= 13 (length timestamps)))
       (dolist (timestamp timestamps)
-        (should (string-match-p "-\\(1[5-9]\\|2[01]\\) Fri 08:00-09:00" timestamp)))
-      (should (string-suffix-p " +1m" (car (last timestamps)))))))
+        (should (string-match-p "-\\(1[5-9]\\|2[01]\\) Fri 08:00-09:00\\'" timestamp))))))
 
 (ert-deftest org-caldav-timestamps-hour-that-does-not-exist ()
   "An hour that a clock change leaves out is the one after it."
@@ -326,6 +323,248 @@ Each is a date with an hour.  The last of TIMESTAMPS repeats each week."
     (should (>= org-caldav--max-instances
                 (length (org-caldav-timestamps-test-import
                          "DTSTART;TZID=America/Los_Angeles:20270301T080000 DURATION:PT30M RRULE:FREQ=DAILY;COUNT=999999999"))))))
+
+;;; Rules with several days
+
+(defun org-caldav-timestamps-test-rule (start rule &rest changes)
+  "Import an event at START, in Los Angeles, that repeats by RULE.
+CHANGES are more properties.  Return its timestamps without the hours
+of the first one."
+  (let* ((timestamps
+          (org-caldav-timestamps-test-import
+           (format "DTSTART;TZID=America/Los_Angeles:%s DURATION:PT30M RRULE:%s%s"
+                   start rule (mapconcat (lambda (change) (concat " " change)) changes ""))))
+         (hours (substring (car timestamps) 14 26)))
+    (mapcar (lambda (timestamp) (string-replace hours "" timestamp)) timestamps)))
+
+(ert-deftest org-caldav-timestamps-weekdays ()
+  "Each weekday of a rule has its instances, and its own repeater."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;TZID=America/Los_Angeles:20270106T100000 DURATION:PT30M RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=FR,WE")
+                   '("2027-01-06 Wed 10:00-10:30 +1w" "2027-01-08 Fri 10:00-10:30 +1w")))
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270106T100000" "FREQ=WEEKLY;WKST=SU;UNTIL=20270123T075959Z;BYDAY=FR,WE")
+                   '("2027-01-06 Wed" "2027-01-08 Fri" "2027-01-13 Wed" "2027-01-15 Fri"
+                     "2027-01-20 Wed" "2027-01-22 Fri")))
+    ;; A number has no meaning in a week.
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270106T100000" "FREQ=WEEKLY;COUNT=2;BYDAY=1WE")
+                   '("2027-01-06 Wed" "2027-01-13 Wed")))
+    ;; COUNT is for all weekdays together.
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270106T100000" "FREQ=WEEKLY;COUNT=3;BYDAY=FR,WE")
+                   '("2027-01-06 Wed" "2027-01-08 Fri" "2027-01-13 Wed")))
+    ;; A change concerns only its own weekday.
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;TZID=America/Los_Angeles:20270104T090000 DURATION:PT30M RRULE:FREQ=WEEKLY;BYDAY=FR,MO,TH,TU,WE EXDATE;TZID=America/Los_Angeles:20270112T090000"
+                    "RECURRENCE-ID;TZID=America/Los_Angeles:20270113T090000 DTSTART;TZID=America/Los_Angeles:20270114T150000 DURATION:PT1H")
+                   '("2027-01-04 Mon 09:00-09:30 +1w" "2027-01-05 Tue 09:00-09:30"
+                     "2027-01-06 Wed 09:00-09:30" "2027-01-07 Thu 09:00-09:30 +1w"
+                     "2027-01-08 Fri 09:00-09:30 +1w" "2027-01-14 Thu 15:00-16:00"
+                     "2027-01-19 Tue 09:00-09:30 +1w" "2027-01-20 Wed 09:00-09:30 +1w")))))
+
+(ert-deftest org-caldav-timestamps-weeks ()
+  "The first day of the week says which weeks a rule leaves out."
+  (org-caldav-timestamps-test-in 'los-angeles
+    ;; An example of RFC 5545.
+    (pcase-dolist (`(,first . ,dates)
+                   '(("" "1997-08-05 Tue" "1997-08-10 Sun" "1997-08-19 Tue" "1997-08-24 Sun")
+                     (";WKST=MO" "1997-08-05 Tue" "1997-08-10 Sun" "1997-08-19 Tue" "1997-08-24 Sun")
+                     (";WKST=SU" "1997-08-05 Tue" "1997-08-17 Sun" "1997-08-19 Tue" "1997-08-31 Sun")))
+      (should (equal (org-caldav-timestamps-test-rule
+                      "19970805T090000" (concat "FREQ=WEEKLY;INTERVAL=2;COUNT=4;BYDAY=TU,SU" first))
+                     dates)))
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270105T090000" "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU,SU;WKST=SU")
+                   '("2027-01-05 Tue +2w" "2027-01-17 Sun +2w")))))
+
+(ert-deftest org-caldav-timestamps-weekdays-near-midnight ()
+  "The weekdays are those of the time zone of the event."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (should (equal (org-caldav-timestamps-test-import
+                    "DTSTART;TZID=Europe/London:20270106T013000 DURATION:PT1H RRULE:FREQ=WEEKLY;BYDAY=FR,WE;COUNT=4")
+                   '("2027-01-05 Tue 17:30-18:30" "2027-01-07 Thu 17:30-18:30"
+                     "2027-01-12 Tue 17:30-18:30" "2027-01-14 Thu 17:30-18:30")))))
+
+(ert-deftest org-caldav-timestamps-weekdays-other-zone ()
+  "Until the end of next year, each weekday has the right hours."
+  (org-caldav-timestamps-test-skip-without-london)
+  (org-caldav-timestamps-test-in 'los-angeles
+    (let* ((year (org-caldav-timestamps-test-year 0))
+           (london (alist-get 'london org-caldav-timestamps-test-zones))
+           (wednesday (calendar-extract-day (calendar-nth-named-day 1 3 6 year)))
+           (timestamps
+            (org-caldav-timestamps-test-import
+             (format "DTSTART;TZID=Europe/London:%d060%dT160000 DURATION:PT1H RRULE:FREQ=WEEKLY;BYDAY=WE,FR"
+                     year wednesday)))
+           expected)
+      (dotimes (week 100)
+        (dolist (more '(0 2))
+          (let ((time (encode-time 0 0 16 (+ wednesday (* 7 week) more) 6 year london)))
+            (when (< (string-to-number (format-time-string "%Y" time)) (+ 2 year))
+              (push (format-time-string "%F %H:%M" time) expected)))))
+      (should (= 2 (cl-count-if (lambda (timestamp) (string-suffix-p " +1w" timestamp))
+                                timestamps)))
+      (should (equal (org-caldav-timestamps-test-hours timestamps) (nreverse expected))))))
+
+(ert-deftest org-caldav-timestamps-start-outside-of-rule ()
+  "The start is the first instance, also on a day that the rule leaves out."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270104T090000" "FREQ=WEEKLY;COUNT=4;BYDAY=WE,FR")
+                   '("2027-01-04 Mon" "2027-01-06 Wed" "2027-01-08 Fri" "2027-01-13 Wed")))
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270104T090000" "FREQ=WEEKLY;BYDAY=WE,FR")
+                   '("2027-01-04 Mon" "2027-01-06 Wed +1w" "2027-01-08 Fri +1w")))
+    ;; Far in the future too.
+    (let ((year (org-caldav-timestamps-test-year 5)))
+      (should (equal (mapcar (lambda (timestamp) (substring timestamp 11))
+                             (org-caldav-timestamps-test-rule
+                              (format "%d%02d%02dT090000" year 1
+                                      (calendar-extract-day (calendar-nth-named-day 1 1 1 year)))
+                              "FREQ=WEEKLY;BYDAY=WE"))
+                     '("Mon" "Wed +1w"))))))
+
+(ert-deftest org-caldav-timestamps-days-without-repeater ()
+  "The instances of a rule that no repeater can express are listed."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (let ((year (org-caldav-timestamps-test-year 1)))
+      (dolist (rule '("FREQ=WEEKLY;BYMONTH=12;BYDAY=MO,TU,WE,TH,FR,SA,SU" "FREQ=DAILY;BYMONTHDAY=1,31"
+                      "FREQ=YEARLY;BYYEARDAY=335,-1" "FREQ=YEARLY;BYWEEKNO=49,50"
+                      "FREQ=MONTHLY;BYMONTHDAY=1,-4"
+                      "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=1"))
+        (let ((timestamps (org-caldav-timestamps-test-rule (format "%d1201T090000" year) rule)))
+          (should (cdr timestamps))
+          (should-not (string-search "+" (string-join timestamps)))))
+      ;; The last day of February is the 28th.
+      (let ((timestamps (org-caldav-timestamps-test-rule
+                         "20270228T090000" "FREQ=MONTHLY;BYMONTHDAY=-1")))
+        (should (equal (seq-take timestamps 3)
+                       '("2027-02-28 Sun" "2027-03-31 Wed" "2027-04-30 Fri")))))
+    (should (equal (org-caldav--series-dates 740000 '((FREQ "WEEKLY") (BYDAY "MO" "TU" "WE" "TH" "FR" "SA" "SU"))
+                                             740009)
+                   (number-sequence 740000 740009)))))
+
+(ert-deftest org-caldav-timestamps-days ()
+  "A daily rule for some weekdays is one for each week."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270107T090000" "FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;COUNT=4")
+                   '("2027-01-07 Thu" "2027-01-08 Fri" "2027-01-11 Mon" "2027-01-12 Tue")))
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270107T090000" "FREQ=DAILY;INTERVAL=2;BYDAY=TH,FR,SA")
+                   '("2027-01-07 Thu +2w" "2027-01-09 Sat +2w" "2027-01-15 Fri +2w")))
+    (should (equal (org-caldav-timestamps-test-rule
+                    "20270107T090000" "FREQ=DAILY;BYMONTH=1;BYMONTHDAY=7,-1;COUNT=3")
+                   '("2027-01-07 Thu" "2027-01-31 Sun" "2028-01-07 Fri")))
+    (should (equal (org-caldav-timestamps-test-rule "20270107T090000" "FREQ=DAILY;INTERVAL=3")
+                   '("2027-01-07 Thu +3d")))))
+
+(ert-deftest org-caldav-timestamps-several-days-of-a-month ()
+  "A monthly rule can have several days."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (pcase-dolist (`(,rule . ,dates)
+                   '(("FREQ=MONTHLY;BYDAY=2TU,-1FR;COUNT=4"
+                      "2027-01-12 Tue" "2027-01-29 Fri" "2027-02-09 Tue" "2027-02-26 Fri")
+                     ("FREQ=MONTHLY;BYMONTHDAY=12,31,-2;COUNT=5"
+                      "2027-01-12 Tue" "2027-01-30 Sat" "2027-01-31 Sun" "2027-02-12 Fri" "2027-02-27 Sat")
+                     ;; The last working day.
+                     ("FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;COUNT=3"
+                      "2027-01-12 Tue" "2027-01-29 Fri" "2027-02-26 Fri")
+                     ("FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13;COUNT=3"
+                      "2027-01-12 Tue" "2027-08-13 Fri" "2028-10-13 Fri")
+                     ("FREQ=MONTHLY;BYMONTHDAY=12,20" "2027-01-12 Tue +1m" "2027-01-20 Wed +1m")
+                     ("FREQ=MONTHLY;BYMONTH=1,7" "2027-01-12 Tue +1y" "2027-07-12 Mon +1y")))
+      (should (equal (org-caldav-timestamps-test-rule "20270112T090000" rule) dates)))
+    ;; Org moves the last day of January to March.
+    (let ((timestamps (org-caldav-timestamps-test-rule
+                       (format "%d0115T090000" (org-caldav-timestamps-test-year 1))
+                       "FREQ=MONTHLY;BYMONTHDAY=15,31")))
+      (should (string-suffix-p " +1m" (car timestamps)))
+      ;; With one after the end of next year.
+      (should (= 9 (length timestamps)))
+      (dolist (timestamp (cdr timestamps))
+        (should (string-match-p "-31 [A-Z][a-z][a-z]\\'" timestamp))))))
+
+(ert-deftest org-caldav-timestamps-several-days-of-a-year ()
+  "A yearly rule can have several days."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (pcase-dolist (`(,rule . ,dates)
+                   '(("FREQ=YEARLY;BYMONTH=1,7;COUNT=3" "2027-01-12 Tue" "2027-07-12 Mon" "2028-01-12 Wed")
+                     ("FREQ=YEARLY;BYMONTH=1,7" "2027-01-12 Tue +1y" "2027-07-12 Mon +1y")
+                     ("FREQ=YEARLY;BYMONTH=1,12;BYMONTHDAY=12,31"
+                      "2027-01-12 Tue +1y" "2027-01-31 Sun +1y" "2027-12-12 Sun +1y" "2027-12-31 Fri +1y")
+                     ("FREQ=YEARLY;INTERVAL=2;BYMONTH=1,11;BYDAY=2TU,4TH;COUNT=5"
+                      "2027-01-12 Tue" "2027-01-28 Thu" "2027-11-09 Tue" "2027-11-25 Thu" "2029-01-09 Tue")
+                     ("FREQ=YEARLY;BYDAY=2TU,-1FR;COUNT=3" "2027-01-12 Tue" "2027-12-31 Fri" "2028-01-11 Tue")
+                     ("FREQ=YEARLY;BYYEARDAY=12,-1;COUNT=3" "2027-01-12 Tue" "2027-12-31 Fri" "2028-01-12 Wed")
+                     ;; The first days of a year can be in the last week of another.
+                     ("FREQ=YEARLY;BYWEEKNO=2,53;BYDAY=TU,FR;COUNT=4"
+                      "2027-01-12 Tue" "2027-01-15 Fri" "2028-01-11 Tue" "2028-01-14 Fri")))
+      (should (equal (org-caldav-timestamps-test-rule "20270112T090000" rule) dates)))
+    ;; 2026 has 53 weeks.
+    (should (equal (org-caldav-timestamps-test-rule "20260106T090000" "FREQ=YEARLY;BYWEEKNO=-1;COUNT=3")
+                   '("2026-01-06 Tue" "2026-12-29 Tue" "2027-12-28 Tue")))
+    ;; Org would move it to March 1.
+    (dolist (timestamp (org-caldav-timestamps-test-rule "20240229T090000" "FREQ=YEARLY"))
+      (should (string-match-p "-02-29 [A-Z][a-z][a-z]\\'" timestamp)))))
+
+(ert-deftest org-caldav-timestamps-minutes ()
+  "A rule that is not about days gives the first instance, not one each month."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (dolist (frequency '("MINUTELY" "SECONDLY"))
+      (should (equal (org-caldav-timestamps-test-rule
+                      "20270112T090000" (concat "FREQ=" frequency ";INTERVAL=30"))
+                     '("2027-01-12 Tue"))))))
+
+(ert-deftest org-caldav-timestamps-own-weekdays ()
+  "An entry that comes from Org has repeaters as well."
+  (org-caldav-timestamps-test-in 'los-angeles
+    (cl-flet ((own (date day &rest rule)
+                (org-caldav--event-timestamps
+                 `((start-d . ,date) (start-t . "09:00") (end-d . ,date) (end-t . "10:00")
+                   (clock 0 0 17 ,day 1 2027 nil -1 nil) (zone . t) (rrule-props ,@rule))
+                 nil nil t)))
+      (should (equal (own "4 1 2027" 4 '(FREQ "WEEKLY") '(BYDAY "MO" "WE"))
+                     '("<2027-01-04 Mon 09:00-10:00 +1w>" "<2027-01-06 Wed 09:00-10:00 +1w>")))
+      (should-not (string-search "+" (string-join (own "15 1 2027" 15 '(FREQ "MONTHLY") '(BYDAY "3FR")))))
+      ;; This is what the user wrote.
+      (should (equal (own "31 1 2027" 31 '(FREQ "MONTHLY"))
+                     '("<2027-01-31 Sun 09:00-10:00 +1m>"))))))
+
+;;; Several repeaters in one entry
+
+(ert-deftest org-caldav-timestamps-agenda ()
+  "The agenda shows the instances of each repeater, once each day."
+  (require 'org-agenda)
+  (let ((file (make-temp-file "org-caldav-test" nil ".org"
+                              "* Standup\n<2027-01-06 Wed 10:00-10:30>\n<2027-01-08 Fri 10:00-10:30 +1w>\n<2027-01-20 Wed 10:00-10:30 +1w>\n"))
+        (org-agenda-files nil)
+        shown)
+    (unwind-protect
+        (dotimes (day 30)
+          (let ((date (calendar-gregorian-from-absolute
+                       (+ day (calendar-absolute-from-gregorian '(1 1 2027))))))
+            (dolist (_ (org-agenda-get-day-entries file date :timestamp))
+              (push (calendar-extract-day date) shown))))
+      (org-release-buffers org-agenda-new-buffers)
+      (setq org-agenda-new-buffers nil)
+      (when-let* ((buffer (find-buffer-visiting file)))
+        (kill-buffer buffer))
+      (delete-file file))
+    (should (equal (nreverse shown) '(6 8 15 20 22 27 29)))))
+
+(ert-deftest org-caldav-timestamps-replace-repeaters ()
+  "All repeaters of an entry are replaced when its event changes."
+  (let ((org-inhibit-startup t))
+    (with-temp-buffer
+      (org-mode)
+      (insert "* Standup\n:PROPERTIES:\n:ID: a\n:END:\n\n<2027-01-06 Wed 10:00-10:30 +1w>\n<2027-01-08 Fri 10:00-10:30 +1w>\nText\n<2027-01-09 Sat>\n")
+      (org-caldav--replace-bare-timestamps
+       "" '("<2027-01-05 Tue 10:00-10:30 +1w>" "<2027-01-07 Thu 10:00-10:30 +1w>" "<2027-01-08 Fri 11:00 +1w>"))
+      (should (equal (buffer-string)
+                     "* Standup\n:PROPERTIES:\n:ID: a\n:END:\n\n<2027-01-05 Tue 10:00-10:30 +1w>\n<2027-01-07 Thu 10:00-10:30 +1w>\n<2027-01-08 Fri 11:00 +1w>\nText\n<2027-01-09 Sat>\n")))))
 
 (provide 'org-caldav-timestamps-test)
 ;;; org-caldav-timestamps-test.el ends here

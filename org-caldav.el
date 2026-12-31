@@ -3251,6 +3251,10 @@ DATE is given as european date \"DD MM YYYY\"."
   "Number of instances of an event that are computed at most.
 Others can send an invitation that repeats forever.")
 
+(defconst org-caldav--max-days 36525
+  "Number of days after the first instance that are searched for others.
+A rule can have no other instance at all, such as each February 30.")
+
 (defun org-caldav--horizon ()
   "Return the date up to which instances of a series without an end are computed.
 This is the last day of next year, as an absolute date."
@@ -3269,35 +3273,131 @@ This is the last day of next year, as an absolute date."
    (list (decoded-time-month datetime) (decoded-time-day datetime)
 	 (decoded-time-year datetime))))
 
-(defun org-caldav--month-date (first months rule)
-  "Return the date on which RULE repeats an event, MONTHS after the first time.
-FIRST is the date of the first time.  Dates are absolute.  Return nil if
-that month has no such date, such as a February 30."
-  (pcase-let* ((`(,month ,day ,year) (calendar-gregorian-from-absolute first))
-	       (total (+ (* 12 year) (1- month) months))
-	       (month (1+ (% total 12)))
-	       (year (/ total 12))
-	       (length (calendar-last-day-of-month month year))
-	       (weekdays (cdr (assq 'BYDAY rule)))
-	       (monthdays (cdr (assq 'BYMONTHDAY rule))))
-    (cond
-     ((and (= 1 (length weekdays))
-	   ;; Without a month, the number would count in the year.
-	   (or (equal (cadr (assq 'FREQ rule)) "MONTHLY") (assq 'BYMONTH rule))
-	   (string-match "\\`\\([+-]?[1-5]\\)\\([A-Z][A-Z]\\)\\'" (car weekdays)))
-      (let ((date (calendar-nth-named-day
-		   (string-to-number (match-string 1 (car weekdays)))
-		   (or (seq-position '("SU" "MO" "TU" "WE" "TH" "FR" "SA")
-				     (match-string 2 (car weekdays)))
-		       0)
-		   month year)))
-	(setq day (if (= month (calendar-extract-month date))
-		      (calendar-extract-day date)
-		    0))))
-     ((and (= 1 (length monthdays)) (string-prefix-p "-" (car monthdays)))
-      (setq day (+ length 1 (string-to-number (car monthdays))))))
-    (when (<= 1 day length)
-      (calendar-absolute-from-gregorian (list month day year)))))
+(defun org-caldav--weekday (name)
+  "Return the number of the weekday NAME of iCalendar, or nil."
+  (seq-position '("SU" "MO" "TU" "WE" "TH" "FR" "SA") name))
+
+(defun org-caldav--rrule-parts (first rule)
+  "Return on which days RULE repeats an event that starts on FIRST.
+This is an alist from the names of its parts to their numbers.  Those of
+BYDAY are pairs (WEEKDAY . N), for the Nth such day of the month or of the
+year.  N is 0 for all of them.  FIRST, an absolute date, gives what RULE
+leaves out."
+  (pcase-let* ((`(,month ,date ,_) (calendar-gregorian-from-absolute first))
+	       (weekday (list 'BYDAY (cons (mod first 7) 0)))
+	       (freq (cadr (assq 'FREQ rule)))
+	       (parts nil)
+	       (has (lambda (&rest names)
+		      (seq-some (lambda (name) (assq name parts)) names))))
+    (dolist (name '(BYMONTH BYMONTHDAY BYYEARDAY BYWEEKNO BYDAY BYSETPOS))
+      (dolist (text (cdr (assq name rule)))
+	(when (string-match "\\`\\([-+]?[0-9]*\\)\\([A-Z]*\\)\\'" text)
+	  (let ((number (string-to-number (match-string 1 text)))
+		(weekday (org-caldav--weekday (match-string 2 text))))
+	    (when (if (eq name 'BYDAY) weekday (/= number 0))
+	      (push (if (eq name 'BYDAY)
+			(cons weekday (if (member freq '("MONTHLY" "YEARLY")) number 0))
+		      number)
+		    (alist-get name parts)))))))
+    (pcase freq
+      ("WEEKLY"
+       (unless (funcall has 'BYDAY)
+	 (push weekday parts)))
+      ("MONTHLY"
+       (unless (funcall has 'BYDAY 'BYMONTHDAY)
+	 (push (list 'BYMONTHDAY date) parts)))
+      ("YEARLY"
+       (cond ((funcall has 'BYDAY 'BYMONTHDAY 'BYYEARDAY))
+	     ((funcall has 'BYWEEKNO)
+	      (push weekday parts))
+	     (t
+	      (push (list 'BYMONTHDAY date) parts)
+	      (unless (funcall has 'BYMONTH)
+		(push (list 'BYMONTH month) parts))))))
+    parts))
+
+(defun org-caldav--rrule-day-p (day rule parts)
+  "Return non-nil if RULE can repeat an event on DAY, an absolute date.
+PARTS is from `org-caldav--rrule-parts'.  This does not look at the
+interval of RULE, nor at its BYSETPOS."
+  (pcase-let* ((`(,month ,date ,year) (calendar-gregorian-from-absolute day))
+	       (month-length (calendar-last-day-of-month month year))
+	       (new-year (calendar-absolute-from-gregorian (list 1 1 year)))
+	       (year-length (if (calendar-leap-year-p year) 366 365))
+	       (in-month (or (assq 'BYMONTH parts)
+			     (equal (cadr (assq 'FREQ rule)) "MONTHLY"))))
+    (cl-flet* ((nth-p (numbers n total)
+		 ;; Negative numbers count from the end.
+		 (or (memql n numbers) (memql (- n total 1) numbers)))
+	       (allowed (name n total)
+		 (or (not (assq name parts)) (nth-p (alist-get name parts) n total))))
+      (and (allowed 'BYMONTH month 12)
+	   (allowed 'BYMONTHDAY date month-length)
+	   (allowed 'BYYEARDAY (- day new-year -1) year-length)
+	   (or (not (assq 'BYWEEKNO parts))
+	       (apply #'allowed 'BYWEEKNO (org-caldav--week-number day rule)))
+	   (or (not (assq 'BYDAY parts))
+	       (seq-some
+		(pcase-lambda (`(,weekday . ,n))
+		  (and (= weekday (mod day 7))
+		       (or (= n 0)
+			   (pcase-let ((`(,before . ,total)
+					(if in-month
+					    (cons (1- date) month-length)
+					  (cons (- day new-year) year-length))))
+			     (= n (if (> n 0)
+				      (1+ (/ before 7))
+				    (- (1+ (/ (- total before 1) 7)))))))))
+		(alist-get 'BYDAY parts)))))))
+
+(defun org-caldav--week-start (day rule)
+  "Return the first day of the week of DAY, with weeks as in RULE."
+  (- day (mod (- day (or (org-caldav--weekday (cadr (assq 'WKST rule))) 1)) 7)))
+
+(defun org-caldav--week-number (day rule)
+  "Return the week number of DAY and the number of weeks of its year.
+A week belongs to the year that has at least four of its days."
+  (let* ((middle (+ 3 (org-caldav--week-start day rule)))
+	 (year (calendar-extract-year (calendar-gregorian-from-absolute middle)))
+	 (new-year (calendar-absolute-from-gregorian (list 1 1 year)))
+	 (last (org-caldav--week-start
+		(calendar-absolute-from-gregorian (list 12 28 year)) rule)))
+    (list (1+ (/ (- middle new-year) 7))
+	  (1+ (/ (- (+ 3 last) new-year) 7)))))
+
+(defun org-caldav--rrule-period (first rule n)
+  "Return the days in which RULE finds instances after N intervals.
+FIRST is the first day of the event.  The value is a cons cell with the
+first of these days, and the one after the last."
+  (pcase-let* ((`(,month ,_ ,year) (calendar-gregorian-from-absolute first))
+	       (n (* n (cdr (org-caldav--rrule-interval rule))))
+	       (months (+ (* 12 year) (1- month))))
+    (cl-flet ((month-start (months)
+		(calendar-absolute-from-gregorian
+		 (list (1+ (% months 12)) 1 (/ months 12)))))
+      (pcase (cadr (assq 'FREQ rule))
+	("DAILY" (cons (+ first n) (+ first n 1)))
+	("WEEKLY" (let ((week (+ (org-caldav--week-start first rule) n)))
+		    (cons week (+ week 7))))
+	("MONTHLY" (cons (month-start (+ months n)) (month-start (+ months n 1))))
+	("YEARLY" (let ((months (+ (* 12 year) n)))
+		    (cons (month-start months) (month-start (+ months 12)))))))))
+
+(defun org-caldav--rrule-days (period rule parts)
+  "Return the days of PERIOD on which RULE repeats an event.
+PERIOD is from `org-caldav--rrule-period', and PARTS is from
+`org-caldav--rrule-parts'."
+  (let* ((days (seq-filter (lambda (day) (org-caldav--rrule-day-p day rule parts))
+			   (number-sequence (car period) (1- (cdr period)))))
+	 (positions (alist-get 'BYSETPOS parts))
+	 (total (length days))
+	 (n 0))
+    (if (null positions)
+	days
+      (seq-filter (lambda (_)
+		    (setq n (1+ n))
+		    (or (memql n positions) (memql (- n total 1) positions)))
+		  days))))
 
 (defun org-caldav--rrule-interval (rule)
   "Return the interval of RULE as (UNIT . NUMBER), or nil if Org has none.
@@ -3309,25 +3409,70 @@ UNIT is `day' or `month'."
       ("MONTHLY" (cons 'month interval))
       ("YEARLY" (cons 'month (* 12 interval))))))
 
-(defun org-caldav--series-dates (first rule last)
+(defun org-caldav--rrule-cycle (rule parts)
+  "Return a rule after whose interval the days of RULE are the same again.
+PARTS is from `org-caldav--rrule-parts'.  An event on several weekdays
+gets one Org repeater for each, with this interval."
+  (pcase-let ((`(,_ . ,number) (org-caldav--rrule-interval rule)))
+    (pcase (cadr (assq 'FREQ rule))
+      ((and "DAILY" (guard (assq 'BYDAY parts)))
+       `((FREQ "WEEKLY") (INTERVAL ,(number-to-string (/ (cl-lcm number 7) 7)))))
+      ((and "MONTHLY" (guard (assq 'BYMONTH parts)))
+       `((FREQ "YEARLY") (INTERVAL ,(number-to-string (/ (cl-lcm number 12) 12)))))
+      (_ rule))))
+
+(defun org-caldav--after-interval (day interval)
+  "Return the date INTERVAL after DAY, both absolute.
+INTERVAL is from `org-caldav--rrule-interval'."
+  (pcase-let ((`(,month ,date ,year) (calendar-gregorian-from-absolute day)))
+    (if (eq (car interval) 'day)
+	(+ day (cdr interval))
+      (let* ((months (+ (* 12 year) (1- month) (cdr interval)))
+	     (month (1+ (% months 12)))
+	     (year (/ months 12)))
+	(calendar-absolute-from-gregorian
+	 (list month (min date (calendar-last-day-of-month month year)) year))))))
+
+(defun org-caldav--repeater-p (day first rule parts)
+  "Return non-nil if an Org repeater on DAY gives only instances of RULE.
+The repeater has the interval of `org-caldav--rrule-cycle'.  DAY is one of
+the `org-caldav--series-dates' for FIRST and RULE, and PARTS is from
+`org-caldav--rrule-parts'."
+  (pcase-let ((`(,month ,date ,_) (calendar-gregorian-from-absolute day))
+	      (`(,unit . ,number)
+	       (org-caldav--rrule-interval (org-caldav--rrule-cycle rule parts))))
+    (and (not (or (assq 'BYYEARDAY parts) (assq 'BYWEEKNO parts)))
+	 (if (eq unit 'day)
+	     (not (or (assq 'BYMONTH parts) (assq 'BYMONTHDAY parts)))
+	   (and (not (or (assq 'BYDAY parts) (assq 'BYSETPOS parts)))
+		;; Months, or Februaries, have other lengths.
+		(or (and (<= date 28)
+			 (not (seq-some #'cl-minusp (alist-get 'BYMONTHDAY parts))))
+		    (and (= 0 (% number 12)) (/= month 2)))))
+	 ;; An event can start on a day that its rule does not have.
+	 (or (/= day first)
+	     (memql first (org-caldav--rrule-days
+			   (org-caldav--rrule-period first rule 0) rule parts))))))
+
+(defun org-caldav--series-dates (first rule limit)
   "Return the dates on which RULE repeats an event that starts on FIRST.
-Dates are absolute.  The last one is the first date after LAST, unless
-RULE has a COUNT that ends the series before."
-  (pcase-let ((`(,unit . ,number) (org-caldav--rrule-interval rule))
-	      (count (if (assq 'COUNT rule)
-			 (org-caldav--rrule-count rule)
-		       org-caldav--max-instances))
-	      (n 0)
-	      (date nil)
-	      (dates nil))
-    (while (and (< n org-caldav--max-instances)
-		(> count 0)
-		(or (null date) (null last) (<= date last)))
-      (when-let* ((next (cond ((zerop n) first)
-			      ((eq unit 'day) (+ first (* n number)))
-			      (t (org-caldav--month-date first (* n number) rule)))))
-	(push (setq date next) dates)
-	(setq count (1- count)))
+Dates are absolute, and none is after LIMIT, unless it is nil.  FIRST is
+always one of them, and counts for the COUNT of RULE."
+  (let ((parts (org-caldav--rrule-parts first rule))
+	(limit (min (+ first org-caldav--max-days) (or limit most-positive-fixnum)))
+	(left (1- (min org-caldav--max-instances
+		       (if (assq 'COUNT rule)
+			   (org-caldav--rrule-count rule)
+			 org-caldav--max-instances))))
+	(dates (list first))
+	(n 0)
+	period)
+    (while (and (> left 0)
+		(<= (car (setq period (org-caldav--rrule-period first rule n))) limit))
+      (dolist (day (org-caldav--rrule-days period rule parts))
+	(when (and (> left 0) (< first day) (<= day limit))
+	  (push day dates)
+	  (setq left (1- left))))
       (setq n (1+ n)))
     (nreverse dates)))
 
@@ -3338,12 +3483,19 @@ DATE is \"DD MM YYYY\", and TIME is \"HH:MM\"."
 	      (`(,hour ,minute) (mapcar #'string-to-number (split-string time ":"))))
     (list 0 minute hour day month year nil -1 nil)))
 
-(defun org-caldav--series (event last)
+(defun org-caldav--first-day (event)
+  "Return the date on which EVENT starts in its time zone, as an absolute date."
+  (let-alist event
+    (if (and .start-t .clock)
+	(org-caldav--decoded-day .clock)
+      (calendar-absolute-from-gregorian (org-caldav--convert-to-calendar .start-d)))))
+
+(defun org-caldav--series (event limit)
   "Return the instances of EVENT, which repeats, as a list of events.
 Each has the dates and the hours of an instance in local time, and also:
   day   Its date in the time zone of EVENT, as an absolute date.
   time  The Lisp time at which it starts, or nil without hours.
-LAST is as in `org-caldav--series-dates'.
+LIMIT is as in `org-caldav--series-dates'.
 
 An instance starts when clocks in the time zone of EVENT show the same
 hour as for the first one, and lasts as long.  This moves its local hours
@@ -3351,11 +3503,10 @@ while clocks here and there are not on the same side of a change."
   (let-alist event
     (let ((calendar-date-style 'european))
       (if (null .start-t)
-	  (let* ((absolute (lambda (date)
-			     (calendar-absolute-from-gregorian
-			      (org-caldav--convert-to-calendar date))))
-		 (first (funcall absolute .start-d))
-		 (more (- (funcall absolute (or .end-d .start-d)) first)))
+	  (let* ((first (org-caldav--first-day event))
+		 (more (- (calendar-absolute-from-gregorian
+			   (org-caldav--convert-to-calendar (or .end-d .start-d)))
+			  first)))
 	    (mapcar
 	     (lambda (day)
 	       (cl-flet ((date (day)
@@ -3365,7 +3516,7 @@ while clocks here and there are not on the same side of a change."
 		 `((day . ,day)
 		   (start-d . ,(date day))
 		   (end-d . ,(date (+ day more))))))
-	     (org-caldav--series-dates first .rrule-props last)))
+	     (org-caldav--series-dates first .rrule-props limit)))
 	(let* ((clock (or .clock (org-caldav--decode-local .start-d .start-t)))
 	       (start (org-caldav-ical-encode clock .zone))
 	       (length (when .end-t
@@ -3388,25 +3539,47 @@ while clocks here and there are not on the same side of a change."
 		 (start-t . ,(org-caldav-ical-time local))
 		 (end-d . ,(org-caldav-ical-date end))
 		 (end-t . ,(org-caldav-ical-time end)))))
-	   (org-caldav--series-dates (org-caldav--decoded-day clock)
-				     .rrule-props last)))))))
+	   (org-caldav--series-dates (org-caldav--first-day event)
+				     .rrule-props limit)))))))
 
-(defun org-caldav--repeats-p (instance next rule)
-  "Return non-nil if an Org repeater for RULE leads from INSTANCE to NEXT."
+(defun org-caldav--repeats-p (instance next interval)
+  "Return non-nil if an Org repeater of INTERVAL leads from INSTANCE to NEXT.
+These are instances whose dates in the time zone of their event are that
+far apart.  In local time, this can be different."
   (let-alist (list (cons 'a instance) (cons 'b next))
-    (and (equal .a.start-t .b.start-t)
-	 (equal .a.end-t .b.end-t)
-	 (equal .b.start-d (or .b.end-d .b.start-d))
-	 (pcase-let ((`(,unit . ,number) (org-caldav--rrule-interval rule))
-		     (`(,month ,day ,year) (org-caldav--convert-to-calendar .a.start-d))
-		     (to (org-caldav--convert-to-calendar .b.start-d)))
-	   (if (eq unit 'day)
-	       (= number (- (calendar-absolute-from-gregorian to)
-			    (calendar-absolute-from-gregorian (list month day year))))
-	     (and (= day (calendar-extract-day to))
-		  (= number (- (+ (* 12 (calendar-extract-year to))
-				  (calendar-extract-month to))
-			       (+ (* 12 year) month)))))))))
+    (cl-flet ((day (date)
+		(calendar-absolute-from-gregorian (org-caldav--convert-to-calendar date))))
+      (and (equal .a.start-t .b.start-t)
+	   (equal .a.end-t .b.end-t)
+	   (equal .b.start-d (or .b.end-d .b.start-d))
+	   (= (day .b.start-d)
+	      (org-caldav--after-interval (day .a.start-d) interval))))))
+
+(defun org-caldav--split-series (instances interval repeater-p)
+  "Return those of INSTANCES that need a timestamp, and those with a repeater.
+The value is a cons cell with two lists, the second one a part of the
+first.  REPEATER-P is called with an instance, and returns nil if the
+repeater of INTERVAL cannot follow it.
+
+Each instance is in a chain with those that a repeater leads to, such as
+all Mondays.  The part of a chain that has only right instances up to its
+end needs one timestamp with a repeater."
+  (let ((last (alist-get 'day (car (last instances))))
+	(chains (make-hash-table))
+	timestamps repeaters)
+    (dolist (instance (reverse instances))
+      (let* ((day (alist-get 'day instance))
+	     (next-day (org-caldav--after-interval day interval))
+	     (next (gethash next-day chains)))
+	(when (and (funcall repeater-p instance)
+		   (or (> next-day last)
+		       (and next (org-caldav--repeats-p instance next interval))))
+	  (setq timestamps (delq next timestamps)
+		repeaters (delq next repeaters))
+	  (push instance repeaters)
+	  (puthash day instance chains))
+	(push instance timestamps)))
+    (cons timestamps repeaters)))
 
 (defun org-caldav--event-timestamps (event &optional exceptions exdates own)
   "Return the Org timestamps of EVENT as a list of strings.
@@ -3414,11 +3587,15 @@ EXCEPTIONS are its moved instances, and EXDATES the dates of the canceled
 ones.  All are as from `org-caldav-convert-event-or-todo--from-buffer'.
 
 An event that repeats until some time gets one timestamp for each
-instance.  One without an end gets a repeater, after a timestamp for each
-instance up to the last one that the repeater would get wrong.  This is
-one that was moved or canceled, or that has other local hours because
+instance.  One without an end gets a repeater, or several, such as one
+for each weekday.  Before its repeater, each weekday has a timestamp for
+each instance up to the last one that the repeater would get wrong.  This
+is one that was moved or canceled, or that has other local hours because
 clocks in the time zone of EVENT change on other days than here.
 Instances after `org-caldav--horizon' do not count.
+
+Org has no repeater for some rules, such as one for the third Friday of
+each month.  Their instances get timestamps up to that horizon.
 
 If OWN is non-nil, the entry comes from Org.  Its repeater then says how
 it repeats, so only EXCEPTIONS and EXDATES count."
@@ -3438,31 +3615,45 @@ it repeats, so only EXCEPTIONS and EXDATES count."
 				    exceptions)
 			    (mapcar (lambda (date) (list (org-caldav--ical-day date)))
 				    exdates)))
-	   (last-change (apply #'max 0 (mapcar #'car changes)))
-	   (instances
-	    (when (org-caldav--rrule-interval rule)
-	      (org-caldav--series
-	       event (cond (bounded until-day)
-			   (own last-change)
-			   (t (max last-change (org-caldav--horizon)))))))
-	   repeater timestamps)
-      (if bounded
-	  (setq instances
-		(seq-filter
-		 (lambda (instance)
-		   (cond (until-time
-			  (not (time-less-p until-time (alist-get 'time instance))))
-			 (until (<= (alist-get 'day instance) until-day))
-			 (t t)))
-		 instances))
-	;; From the end, drop the instances that the repeater gives.
-	(let ((rest (reverse instances)))
-	  (while (and (cdr rest)
-		      (> (alist-get 'day (cadr rest)) last-change)
-		      (org-caldav--repeats-p (cadr rest) (car rest) rule))
-	    (pop rest))
-	  (setq repeater (car rest)
-		instances (nreverse rest))))
+	   (cycle rule)
+	   timestamps instances repeaters)
+      (when (org-caldav--rrule-interval rule)
+	(if bounded
+	    (setq instances
+		  (seq-filter
+		   (lambda (instance)
+		     (cond (until-time
+			    (not (time-less-p until-time (alist-get 'time instance))))
+			   (until (<= (alist-get 'day instance) until-day))
+			   (t t)))
+		   (org-caldav--series event until-day)))
+	  (let* ((first (org-caldav--first-day event))
+		 (parts (org-caldav--rrule-parts first rule))
+		 (interval (org-caldav--rrule-interval
+			    (setq cycle (org-caldav--rrule-cycle rule parts))))
+		 (by-parts (seq-some (lambda (part)
+				       (string-prefix-p "BY" (symbol-name (car part))))
+				     rule))
+		 (repeater-p (lambda (day)
+			       (or (and own (not by-parts))
+				   (org-caldav--repeater-p day first rule parts))))
+		 (last (apply #'max (1- first) (mapcar #'car changes))))
+	    (unless (and own
+			 (seq-every-p repeater-p
+				      (org-caldav--series-dates
+				       first rule (org-caldav--after-interval last interval))))
+	      (setq last (max last (org-caldav--horizon))))
+	    (let ((split (org-caldav--split-series
+			  ;; With one more instance for each repeater.
+			  (org-caldav--series
+			   event (org-caldav--after-interval last interval))
+			  interval
+			  (lambda (instance)
+			    (let ((day (alist-get 'day instance)))
+			      (and (not (assq day changes))
+				   (funcall repeater-p day)))))))
+	      (setq instances (car split)
+		    repeaters (cdr split))))))
       (dolist (instance instances)
 	(let ((change (assq (alist-get 'day instance) changes)))
 	  ;; A canceled instance has no event.
@@ -3471,11 +3662,14 @@ it repeats, so only EXCEPTIONS and EXDATES count."
 	      (push (org-caldav-create-time-range
 		     .start-d .start-t .end-d .end-t
 		     (and (eq instance (car instances)) (alist-get 'e-type event))
-		     (and (eq instance repeater) rule))
+		     (and (memq instance repeaters) cycle))
 		    timestamps)))))
       (or (nreverse timestamps)
 	  (list (org-caldav-create-time-range
-		 .start-d .start-t .end-d .end-t .e-type rule))))))
+		 .start-d .start-t .end-d .end-t .e-type
+		 ;; Months and minutes have the same letter.
+		 (unless (member (cadr (assq 'FREQ rule)) '("MINUTELY" "SECONDLY"))
+		   rule)))))))
 
 (defun org-caldav--replace-bare-timestamps (indent timestamps)
   "Replace the contiguous bare-timestamp block at point with TIMESTAMPS.
@@ -3505,7 +3699,7 @@ caller's intent is to fully replace the block."
     (insert indent ts "\n"))
   (org-caldav--ensure-blank-line-before-timestamp))
 
-(defconst org-caldav--timestamps-version 1
+(defconst org-caldav--timestamps-version 2
   "Number that grows when `org-caldav--event-timestamps' gives other results.
 The next sync then corrects the timestamps of all imported events.")
 

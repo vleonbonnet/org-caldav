@@ -169,6 +169,31 @@ is given, and returns the methods of the requests."
        (should (equal london (org-caldav-test-text inbox)))
        (should-not (member "REPORT" (sync-in 'london)))))))
 
+(ert-deftest org-caldav-zone-weekdays ()
+  "An entry from before rules with several weekdays gets all of them."
+  (org-caldav-zone-test-both
+   (lambda (place)
+     (org-caldav-zone-test-after-sync place
+       (org-caldav-zone-test-put
+        "week@x" "DTSTART:20270601T150000Z DURATION:PT30M RRULE:FREQ=WEEKLY;WKST=SU;BYDAY=TH,TU")
+       (sync-in 'utc)
+       (setq london (org-caldav-test-text inbox))
+       (with-current-buffer inbox
+         (goto-char (point-min))
+         (search-forward "<2027-06-03 Thu 15:00-15:30 +1w>\n")
+         (replace-match "")
+         (save-buffer))
+       (let ((file (org-caldav-sync-state-filename org-caldav-calendar-id)))
+         (with-temp-buffer
+           (insert-file-contents file)
+           (re-search-forward "^(setq org-caldav-previous-zone '((\\([0-9]+\\)")
+           (replace-match "1" t t nil 1)
+           (write-region nil nil file nil 'silent)))
+       (setq org-caldav-background--snapshots nil)
+       (should-not (member "PUT" (sync-in 'utc)))
+       (should (equal (org-caldav-sync-summary) "org-caldav sync: 1 with new timestamps."))
+       (should (equal london (org-caldav-test-text inbox)))))))
+
 (ert-deftest org-caldav-zone-new-version ()
   "Other rules for timestamps also lead to a correction."
   (org-caldav-zone-test-after-sync 'background

@@ -66,18 +66,30 @@ An event with =ICAL_EVENT= that is deleted in the calendar keeps its entry in Or
 * Recurring events
 
 - An event with =COUNT= or =UNTIL= gets one timestamp for each instance.
-- An event without an end gets a repeater.  If it has moved or canceled instances, it first gets one timestamp for each instance up to the last change.
+- An event without an end gets a repeater, and one on several weekdays gets a repeater for each weekday.  If a weekday has moved or canceled instances, it first gets one timestamp for each instance up to the last change.  The same is true for several days of the month, and for several months.
+- The start of an event is always its first instance, even on a day that its rule leaves out.
 - When a series is split with "this and following events", the new series becomes a child of the entry of the old one.
 
 ** Hours of an instance
 
 An instance starts at the same hour as the event in the time zone of the event, and lasts as long.  Its local hours can move, because clocks do not change on the same day everywhere.  A meeting at 16:00 in London is at 08:00 in Los Angeles, and at 09:00 for two or three weeks in March and one in autumn.
 
-A repeater in Org always gives the same local hour, and the same day of the month.  An event without an end that needs another hour or day until the end of next year therefore gets one timestamp for each instance up to the last one that the repeater would get wrong.  Such an event can have many timestamps.  After the end of next year, only the repeater counts, and it can be wrong.
+A repeater in Org always gives the same local hour.  An event without an end that needs another hour until the end of next year therefore gets one timestamp for each instance up to the last one that the repeater would get wrong.  After the end of next year, only the repeater counts, and it can be wrong.
+
+Such an event can have many timestamps.  A meeting in London on each working day that started in January 2026 has 485 of them in Los Angeles at the end of that year.
 
 An entry that you wrote in Org keeps its repeater when its event changes in the calendar.  With ~org-caldav-sync-changes-to-org~ set to =all=, this change makes it an imported entry instead.
 
-Only one day of a rule such as =FREQ=WEEKLY;BYDAY=MO,WE= is imported, the one on which the event starts.
+** Rules without a repeater
+
+Org cannot repeat an entry on the third Friday or on the last day of each month.  An event without an end and with such a rule gets one timestamp for each instance until the end of next year or a little later.  The first sync of each year adds the next ones.  These rules are:
+
+- a weekday in a month or a year, such as =BYDAY=3FR=, and any rule with =BYSETPOS=
+- a day of each month after the 28th, or counted from its end, and each February 29
+- days or weeks of the year (=BYYEARDAY=, =BYWEEKNO=)
+- =DAILY= or =WEEKLY= rules for some months, or for some days of the month
+
+These parts of an event are not imported: =RDATE=, a second =RRULE=, and the hours, minutes and seconds of a rule.  An event that repeats every few hours or minutes gets one timestamp, with a repeater only for hours without an end.
 
 * Another time zone
 
