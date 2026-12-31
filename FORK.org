@@ -65,9 +65,19 @@ An event with =ICAL_EVENT= that is deleted in the calendar keeps its entry in Or
 
 * Recurring events
 
-- An event with moved or canceled instances gets one timestamp for each instance up to the last change, and a repeater after it.
 - An event with =COUNT= or =UNTIL= gets one timestamp for each instance.
+- An event without an end gets a repeater.  If it has moved or canceled instances, it first gets one timestamp for each instance up to the last change.
 - When a series is split with "this and following events", the new series becomes a child of the entry of the old one.
+
+** Hours of an instance
+
+An instance starts at the same hour as the event in the time zone of the event, and lasts as long.  Its local hours can move, because clocks do not change on the same day everywhere.  A meeting at 16:00 in London is at 08:00 in Los Angeles, and at 09:00 for two or three weeks in March and one in autumn.
+
+A repeater in Org always gives the same local hour, and the same day of the month.  An event without an end that needs another hour or day until the end of next year therefore gets one timestamp for each instance up to the last one that the repeater would get wrong.  Such an event can have many timestamps.  After the end of next year, only the repeater counts, and it can be wrong.
+
+An entry that you wrote in Org keeps its repeater when its event changes in the calendar.  With ~org-caldav-sync-changes-to-org~ set to =all=, this change makes it an imported entry instead.
+
+Only one day of a rule such as =FREQ=WEEKLY;BYDAY=MO,WE= is imported, the one on which the event starts.
 
 * A sync that leaves Emacs usable
 

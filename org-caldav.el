@@ -2005,7 +2005,8 @@ The next sync tries again."
 (defun org-caldav--update-event-in-org (cur counter total)
   "Update the event CUR in Org, which is number COUNTER of TOTAL."
   (let ((uid (car cur))
-	eventdata-alist event-exceptions event-exdates buf timesync is-todo)
+	eventdata-alist event-exceptions event-exdates buf timesync is-todo
+	timestamps)
     (catch 'next
       (let ((event-buf (org-caldav-get-event uid)))
 	(unless event-buf
@@ -2033,6 +2034,11 @@ The next sync tries again."
 	    (setq eventdata-alist (plist-get parsed :master))
 	    (setq event-exceptions (plist-get parsed :exceptions))
 	    (setq event-exdates (plist-get parsed :exdates)))))
+      (setq timestamps
+	    (lambda (&optional own)
+	      (unless is-todo
+		(org-caldav--event-timestamps
+		 eventdata-alist event-exceptions event-exdates own))))
       (message "Getting event %d of %d Cal --> Org: %s"
 	       counter total
 	       (or (alist-get 'summary eventdata-alist) uid))
@@ -2044,11 +2050,8 @@ The next sync tries again."
 	  (let* ((base-uid (org-caldav--subseries-base-uid uid))
 		 (parent-marker (when base-uid
 				  (org-id-find base-uid t)))
-		 ;; Compute exception-aware timestamps if applicable.
-		 (exc-ts (org-caldav--build-exception-aware-timestamps
-			  eventdata-alist event-exceptions event-exdates))
 		 (full-alist (append eventdata-alist
-				     `((exception-timestamps . ,exc-ts)))))
+				     `((timestamps . ,(funcall timestamps))))))
 	    (if (and parent-marker
 		     (eq (marker-buffer parent-marker)
 			 (current-buffer)))
@@ -2143,29 +2146,11 @@ which can only be synced to calendar. Ignoring." uid))
 		    (setq timesync
                           (if (search-forward "<%%(" nil t)
                               'orgsexp
-                            (let ((exc-ts (org-caldav--build-exception-aware-timestamps
-                                           eventdata-alist event-exceptions event-exdates)))
-                              (let ((indent (if org-adapt-indentation "  " "")))
-                                (if exc-ts
-                                    ;; Exception-aware: replace the contiguous
-                                    ;; bare-timestamp block with the computed set.
-                                    (org-caldav--replace-bare-timestamps
-                                     indent exc-ts)
-                                  ;; Normal: replace the block with the master
-                                  ;; timestamp plus any UNTIL-bounded instances.
-                                  (let ((tr (org-caldav-create-time-range
-                                             .start-d .start-t
-                                             .end-d .end-t
-                                             .e-type .rrule-props))
-                                        (additional
-                                         (when (and .rrule-props
-                                                    (assoc 'UNTIL .rrule-props))
-                                           (org-caldav--rrule-additional-instances
-                                            .start-d .start-t .end-t
-                                            .rrule-props))))
-                                    (org-caldav--replace-bare-timestamps
-                                     indent (cons tr additional))))
-                                t))))
+                            (org-caldav--replace-bare-timestamps
+                             (if org-adapt-indentation "  " "")
+                             (funcall timestamps
+                                      (not (org-entry-get nil "ICAL_EVENT"))))
+                            t))
                     (widen))
                 ;; Sync scheduled
                 (when .start-d
@@ -2183,15 +2168,13 @@ which can only be synced to calendar. Ignoring." uid))
                                              .completed-d .completed-t)))))
 	    (when (eq org-caldav-sync-changes-to-org 'all)
 	      ;; Sync everything, so first remove the old one.
-	      (let ((level (org-current-level))
-		    (exc-ts (org-caldav--build-exception-aware-timestamps
-			     eventdata-alist event-exceptions event-exdates)))
+	      (let ((level (org-current-level)))
 		(delete-region (org-entry-beginning-position)
 			       (org-entry-end-position))
 		(org-caldav-insert-org-event-or-todo
 		 (append eventdata-alist `((uid . ,uid)
                                            (level . ,level)
-                                           (exception-timestamps . ,exc-ts))))))
+                                           (timestamps . ,(funcall timestamps)))))))
 	    (setq buf (current-buffer))
 	    (push (list org-caldav-calendar-id uid
 			(org-caldav-event-status cur)
@@ -3053,23 +3036,9 @@ Returns MD5 from entry."
           (when .uid (org-set-property "ID" (url-unhex-string .uid)))
           (org-caldav-insert-org-entry--wrapup .categories))
       (insert (make-string (or .level 1) ?*) " " .summary "\n")
-      (let ((indent (if org-adapt-indentation "  " "")))
-        (if .exception-timestamps
-            ;; Exception-aware mode: use pre-computed timestamps.
-            (dolist (ts .exception-timestamps)
-              (insert indent ts "\n"))
-          ;; Normal mode: single timestamp with optional repeater.
-          (insert indent
-                  (org-caldav-create-time-range .start-d .start-t
-                                                .end-d .end-t
-                                                .e-type .rrule-props)
-                  "\n")
-          ;; For bounded recurring events, add remaining instances.
-          (when (and .rrule-props
-                     (org-caldav--rrule-bounded-p .rrule-props))
-            (dolist (ts (org-caldav--rrule-additional-instances
-                         .start-d .start-t .end-t .rrule-props))
-              (insert indent ts "\n")))))
+      (dolist (timestamp (or .timestamps
+                             (org-caldav--event-timestamps eventdata-alist)))
+        (insert (if org-adapt-indentation "  " "") timestamp "\n"))
       (org-caldav--insert-description .description)
       (forward-line -1)
       (when .uid
@@ -3225,259 +3194,235 @@ DATE is given as european date \"DD MM YYYY\"."
   (let ((sdate (mapcar 'string-to-number (split-string date))))
     (list (nth 1 sdate) (nth 0 sdate) (nth 2 sdate))))
 
-(defun org-caldav--parse-ical-datetime (dt-string)
-  "Parse iCalendar datetime DT-STRING to Emacs time value.
-Handles formats like \"20260210T075959Z\" and \"20260210\"."
-  (when (and dt-string (>= (length dt-string) 8))
-    (let* ((year (string-to-number (substring dt-string 0 4)))
-           (month (string-to-number (substring dt-string 4 6)))
-           (day (string-to-number (substring dt-string 6 8)))
-           (has-time (and (> (length dt-string) 8)
-                          (eq (aref dt-string 8) ?T)))
-           (hour (if has-time (string-to-number (substring dt-string 9 11)) 23))
-           (min (if has-time (string-to-number (substring dt-string 11 13)) 59))
-           (sec (if has-time (string-to-number (substring dt-string 13 15)) 59))
-           (tz (if (string-suffix-p "Z" dt-string) 0 nil)))
-      (encode-time sec min hour day month year tz))))
+(defconst org-caldav--max-instances 5000
+  "Number of instances of an event that are computed at most.
+Others can send an invitation that repeats forever.")
 
-(defun org-caldav--rrule-additional-instances (start-d start-t end-t rrule-props)
-  "Compute additional instance timestamps for a bounded RRULE.
-Returns a list of Org timestamp strings for all instances after the first.
-START-D is European date \"DD MM YYYY\", START-T/END-T are \"HH:MM\" or nil.
-RRULE-PROPS is the parsed RRULE alist containing FREQ, INTERVAL, and
-optionally UNTIL and COUNT.  COUNT includes the first instance."
-  (let* ((until-str (cadr (assoc 'UNTIL rrule-props)))
-         (has-count (assq 'COUNT rrule-props))
-         (count (org-caldav--rrule-count rrule-props))
-         (freq (cadr (assoc 'FREQ rrule-props)))
-         (interval (string-to-number
-                    (or (cadr (assoc 'INTERVAL rrule-props)) "1")))
-         (until-time (org-caldav--parse-ical-datetime until-str))
-         (sdate (org-caldav--convert-to-calendar start-d))
-         (stime (when start-t
-                  (mapcar #'string-to-number (split-string start-t ":"))))
-         (hours (if stime (car stime) 0))
-         (minutes (if stime (nth 1 stime) 0))
-         (cur-decoded (decode-time
-                       (encode-time 0 minutes hours
-                                    (calendar-extract-day sdate)
-                                    (calendar-extract-month sdate)
-                                    (calendar-extract-year sdate))))
-         (delta (pcase freq
-                  ("DAILY" (make-decoded-time :day interval))
-                  ("WEEKLY" (make-decoded-time :day (* 7 interval)))
-                  ("MONTHLY" (make-decoded-time :month interval))
-                  ("YEARLY" (make-decoded-time :year interval))))
-         (result nil)
-         ;; COUNT includes DTSTART, so the next timestamp is occurrence 2.
-         (occurrence 2))
-    (when (and delta (or until-time has-count))
-      (setq cur-decoded (decoded-time-add cur-decoded delta))
-      (while (and
-              (or (not has-count) (<= occurrence count))
-              (or (null until-time)
-                  (not (time-less-p until-time (encode-time cur-decoded)))))
-        (let* ((itime (encode-time cur-decoded))
-               (date-str (if start-t
-                             (format-time-string "%Y-%m-%d %a %H:%M" itime)
-                           (format-time-string "%Y-%m-%d %a" itime))))
-          (push (concat "<" date-str
-                        (when end-t (concat "-" end-t))
-                        ">")
-                result))
-        (setq occurrence (1+ occurrence))
-        (setq cur-decoded (decoded-time-add cur-decoded delta))))
-    (nreverse result)))
+(defun org-caldav--horizon ()
+  "Return the date up to which instances of a series without an end are computed.
+This is the last day of next year, as an absolute date."
+  (calendar-absolute-from-gregorian
+   (list 12 31 (1+ (decoded-time-year (decode-time))))))
 
-(defun org-caldav--rrule-next-instance (cur-decoded freq interval byday)
-  "Advance CUR-DECODED to the next RRULE instance.
-FREQ is \"DAILY\", \"WEEKLY\", \"MONTHLY\", or \"YEARLY\".
-INTERVAL is the repeat interval.  BYDAY is the BYDAY value
-\(e.g., \"3FR\" for 3rd Friday) or nil."
-  (pcase freq
-    ("DAILY"
-     (decoded-time-add cur-decoded (make-decoded-time :day interval)))
-    ("WEEKLY"
-     (decoded-time-add cur-decoded (make-decoded-time :day (* 7 interval))))
-    ("MONTHLY"
-     (if (and byday (string-match "\\([0-9]+\\)\\([A-Z]\\{2\\}\\)" byday))
-         ;; BYDAY with ordinal: e.g., "3FR" = 3rd Friday.
-         (let* ((nth (string-to-number (match-string 1 byday)))
-                (day-abbr (match-string 2 byday))
-                (dow (cdr (assoc day-abbr
-                                '(("SU" . 0) ("MO" . 1) ("TU" . 2)
-                                  ("WE" . 3) ("TH" . 4) ("FR" . 5)
-                                  ("SA" . 6)))))
-                ;; Advance to the next month.
-                (next-month (decoded-time-add cur-decoded
-                                              (make-decoded-time :month interval)))
-                (year (decoded-time-year next-month))
-                (month (decoded-time-month next-month))
-                ;; Find the Nth DOW of that month.
-                ;; Start from the 1st of the month.
-                (first-of-month (encode-time 0
-                                             (decoded-time-minute cur-decoded)
-                                             (decoded-time-hour cur-decoded)
-                                             1 month year))
-                (first-dow (decoded-time-weekday (decode-time first-of-month)))
-                ;; Days until the first matching weekday.
-                (days-to-first (mod (- dow first-dow) 7))
-                ;; Day of month for the Nth occurrence.
-                (target-day (+ 1 days-to-first (* 7 (1- nth)))))
-           (decode-time (encode-time 0
-                                     (decoded-time-minute cur-decoded)
-                                     (decoded-time-hour cur-decoded)
-                                     target-day month year)))
-       ;; Simple monthly: same day, next month.
-       (decoded-time-add cur-decoded (make-decoded-time :month interval))))
-    ("YEARLY"
-     (decoded-time-add cur-decoded (make-decoded-time :year interval)))
-    (_ (decoded-time-add cur-decoded (make-decoded-time :day 1)))))
+(defun org-caldav--ical-day (text)
+  "Return the absolute date of the iCalendar date or date-time TEXT."
+  (calendar-absolute-from-gregorian
+   (mapcar #'string-to-number
+	   (list (substring text 4 6) (substring text 6 8) (substring text 0 4)))))
 
-(defun org-caldav--build-exception-aware-timestamps
-    (master-alist exception-alists exdates)
-  "Build a list of Org timestamp strings for a recurring event with exceptions.
-MASTER-ALIST is the main event data (with RRULE).  EXCEPTION-ALISTS is a list
-of event data alists for modified instances (each has a `recurrence-id' key).
-EXDATES is a list of iCal date strings for cancelled instances.
+(defun org-caldav--decoded-day (datetime)
+  "Return the absolute date of the decoded DATETIME."
+  (calendar-absolute-from-gregorian
+   (list (decoded-time-month datetime) (decoded-time-day datetime)
+	 (decoded-time-year datetime))))
 
-Returns a list of timestamp strings, or nil if there are no exceptions or
-exdates (meaning the caller should use normal repeater behavior).
+(defun org-caldav--month-date (first months rule)
+  "Return the date on which RULE repeats an event, MONTHS after the first time.
+FIRST is the date of the first time.  Dates are absolute.  Return nil if
+that month has no such date, such as a February 30."
+  (pcase-let* ((`(,month ,day ,year) (calendar-gregorian-from-absolute first))
+	       (total (+ (* 12 year) (1- month) months))
+	       (month (1+ (% total 12)))
+	       (year (/ total 12))
+	       (length (calendar-last-day-of-month month year))
+	       (weekdays (cdr (assq 'BYDAY rule)))
+	       (monthdays (cdr (assq 'BYMONTHDAY rule))))
+    (cond
+     ((and (= 1 (length weekdays))
+	   ;; Without a month, the number would count in the year.
+	   (or (equal (cadr (assq 'FREQ rule)) "MONTHLY") (assq 'BYMONTH rule))
+	   (string-match "\\`\\([+-]?[1-5]\\)\\([A-Z][A-Z]\\)\\'" (car weekdays)))
+      (let ((date (calendar-nth-named-day
+		   (string-to-number (match-string 1 (car weekdays)))
+		   (or (seq-position '("SU" "MO" "TU" "WE" "TH" "FR" "SA")
+				     (match-string 2 (car weekdays)))
+		       0)
+		   month year)))
+	(setq day (if (= month (calendar-extract-month date))
+		      (calendar-extract-day date)
+		    0))))
+     ((and (= 1 (length monthdays)) (string-prefix-p "-" (car monthdays)))
+      (setq day (+ length 1 (string-to-number (car monthdays))))))
+    (when (<= 1 day length)
+      (calendar-absolute-from-gregorian (list month day year)))))
 
-The strategy: expand individual timestamps from DTSTART up to the last
-exception/exdate date.  Exception dates use their modified time, exdate dates
-are skipped, regular dates use the master's time.  Unbounded series receive a
-final repeater; finite series receive only timestamps within their bounds."
-  (let-alist master-alist
-    (let* ((rrule-props .rrule-props)
-           (freq (cadr (assoc 'FREQ rrule-props)))
-           (interval (string-to-number
-                      (or (cadr (assoc 'INTERVAL rrule-props)) "1")))
-           (has-count (assq 'COUNT rrule-props))
-           (count (org-caldav--rrule-count rrule-props))
-           (byday (cadr (assoc 'BYDAY rrule-props))))
-      (when (and (or exception-alists exdates) freq)
-        ;; Build lookup tables for special dates.
-        ;; Key: "YYYY-MM-DD" string, value: exception alist or 'cancelled.
-        (let ((special-dates (make-hash-table :test 'equal))
-              (last-special-time nil))
-          ;; Register exception dates (keyed by RECURRENCE-ID date).
-          (dolist (exc exception-alists)
-            (let* ((recurrence-id (cdr (assq 'recurrence-id exc)))
-                   (exc-time (org-caldav--parse-ical-datetime recurrence-id))
-                   (date-key (format-time-string "%Y-%m-%d" exc-time)))
-              (puthash date-key exc special-dates)
-              (when (or (null last-special-time)
-                        (time-less-p last-special-time exc-time))
-                (setq last-special-time exc-time))))
-          ;; Register exdates.
-          (dolist (exd exdates)
-            (let* ((exd-time (org-caldav--parse-ical-datetime exd))
-                   (date-key (format-time-string "%Y-%m-%d" exd-time)))
-              (puthash date-key 'cancelled special-dates)
-              (when (or (null last-special-time)
-                        (time-less-p last-special-time exd-time))
-                (setq last-special-time exd-time))))
-          ;; Generate instance dates from master DTSTART to last-special-time.
-          (let* ((until-str (cadr (assoc 'UNTIL rrule-props)))
-                 (until-time (when until-str
-                               (org-caldav--parse-ical-datetime until-str)))
-                 (sdate (org-caldav--convert-to-calendar .start-d))
-                 (stime (when .start-t
-                          (mapcar #'string-to-number
-                                  (split-string .start-t ":"))))
-                 (hours (if stime (car stime) 0))
-                 (minutes (if stime (nth 1 stime) 0))
-                 (start-time (encode-time 0 minutes hours
-                                          (calendar-extract-day sdate)
-                                          (calendar-extract-month sdate)
-                                          (calendar-extract-year sdate)))
-                 (cur-decoded (decode-time start-time))
-                 (result nil)
-                 ;; COUNT includes DTSTART.
-                 (occurrence 1))
-            ;; Walk through instances up to and including the last special date.
-            (while (and
-                    (not (time-less-p last-special-time
-                                      (encode-time cur-decoded)))
-                    (or (not has-count) (<= occurrence count))
-                    (or (null until-time)
-                        (not (time-less-p until-time
-                                          (encode-time cur-decoded)))))
-              (let* ((cur-time (encode-time cur-decoded))
-                     (date-key (format-time-string "%Y-%m-%d" cur-time))
-                     (special (gethash date-key special-dates))
-                     ;; Skip instances past UNTIL.
-                     (past-until (and until-time
-                                     (time-less-p until-time cur-time))))
-                (cond
-                 (past-until nil)
-                 ;; Cancelled instance — skip.
-                 ((eq special 'cancelled) nil)
-                 ;; Exception instance — use its actual DTSTART date and time.
-                 (special
-                  (let* ((exc-start-d (cdr (assq 'start-d special)))
-                         (exc-start-t (cdr (assq 'start-t special)))
-                         (exc-end-t (cdr (assq 'end-t special)))
-                         (exc-sdate (org-caldav--convert-to-calendar exc-start-d))
-                         (exc-time (encode-time
-                                    0
-                                    (if exc-start-t
-                                        (string-to-number
-                                         (substring exc-start-t 3 5))
-                                      0)
-                                    (if exc-start-t
-                                        (string-to-number
-                                         (substring exc-start-t 0 2))
-                                      0)
-                                    (calendar-extract-day exc-sdate)
-                                    (calendar-extract-month exc-sdate)
-                                    (calendar-extract-year exc-sdate)))
-                         (ts-date (if exc-start-t
-                                      (format-time-string "%Y-%m-%d %a %H:%M"
-                                                          exc-time)
-                                    (format-time-string "%Y-%m-%d %a"
-                                                        exc-time)))
-                         (exc-ts (concat "<" ts-date
-                                         (when exc-end-t
-                                           (concat "-" exc-end-t))
-                                         ">")))
-                    (push exc-ts result)))
-                 ;; Regular instance — use master's time pattern.
-                 (t
-                  (let* ((itime (encode-time cur-decoded))
-                         (ts-date (if .start-t
-                                      (format-time-string "%Y-%m-%d %a %H:%M"
-                                                          itime)
-                                    (format-time-string "%Y-%m-%d %a" itime)))
-                         (ts (concat "<" ts-date
-                                     (when .end-t
-                                       (concat "-" .end-t))
-                                     ">")))
-                    (push ts result)))))
-              ;; Advance to next instance.
-              (setq occurrence (1+ occurrence))
-              (setq cur-decoded
-                    (org-caldav--rrule-next-instance cur-decoded
-                                                     freq interval byday)))
-            ;; Final timestamp: next regular instance after all specials.
-            ;; Only add a repeater if the RRULE has no finite bound;
-            ;; otherwise the expanded timestamps already cover everything.
-            (let* ((itime (encode-time cur-decoded)))
-              ;; Skip if either finite bound has been reached.
-              (unless (or (and has-count (> occurrence count))
-                          (and until-time (time-less-p until-time itime)))
-                (let* ((ts-date (if .start-t
-                                    (format-time-string "%Y-%m-%d %a %H:%M" itime)
-                                  (format-time-string "%Y-%m-%d %a" itime)))
-                       (repeater (unless (org-caldav--rrule-bounded-p rrule-props)
-                                   (format " +%d%s" interval
-                                           (downcase (substring freq 0 1)))))
-                       (ts (concat "<" ts-date
-                                   (when .end-t (concat "-" .end-t))
-                                   (or repeater "") ">")))
-                  (push ts result))))
-            (nreverse result)))))))
+(defun org-caldav--rrule-interval (rule)
+  "Return the interval of RULE as (UNIT . NUMBER), or nil if Org has none.
+UNIT is `day' or `month'."
+  (let ((interval (max 1 (string-to-number (or (cadr (assq 'INTERVAL rule)) "1")))))
+    (pcase (cadr (assq 'FREQ rule))
+      ("DAILY" (cons 'day interval))
+      ("WEEKLY" (cons 'day (* 7 interval)))
+      ("MONTHLY" (cons 'month interval))
+      ("YEARLY" (cons 'month (* 12 interval))))))
+
+(defun org-caldav--series-dates (first rule last)
+  "Return the dates on which RULE repeats an event that starts on FIRST.
+Dates are absolute.  The last one is the first date after LAST, unless
+RULE has a COUNT that ends the series before."
+  (pcase-let ((`(,unit . ,number) (org-caldav--rrule-interval rule))
+	      (count (if (assq 'COUNT rule)
+			 (org-caldav--rrule-count rule)
+		       org-caldav--max-instances))
+	      (n 0)
+	      (date nil)
+	      (dates nil))
+    (while (and (< n org-caldav--max-instances)
+		(> count 0)
+		(or (null date) (null last) (<= date last)))
+      (when-let* ((next (cond ((zerop n) first)
+			      ((eq unit 'day) (+ first (* n number)))
+			      (t (org-caldav--month-date first (* n number) rule)))))
+	(push (setq date next) dates)
+	(setq count (1- count)))
+      (setq n (1+ n)))
+    (nreverse dates)))
+
+(defun org-caldav--decode-local (date time)
+  "Return DATE and TIME as a decoded time without a zone.
+DATE is \"DD MM YYYY\", and TIME is \"HH:MM\"."
+  (pcase-let ((`(,month ,day ,year) (org-caldav--convert-to-calendar date))
+	      (`(,hour ,minute) (mapcar #'string-to-number (split-string time ":"))))
+    (list 0 minute hour day month year nil -1 nil)))
+
+(defun org-caldav--series (event last)
+  "Return the instances of EVENT, which repeats, as a list of events.
+Each has the dates and the hours of an instance in local time, and also:
+  day   Its date in the time zone of EVENT, as an absolute date.
+  time  The Lisp time at which it starts, or nil without hours.
+LAST is as in `org-caldav--series-dates'.
+
+An instance starts when clocks in the time zone of EVENT show the same
+hour as for the first one, and lasts as long.  This moves its local hours
+while clocks here and there are not on the same side of a change."
+  (let-alist event
+    (let ((calendar-date-style 'european))
+      (if (null .start-t)
+	  (let* ((absolute (lambda (date)
+			     (calendar-absolute-from-gregorian
+			      (org-caldav--convert-to-calendar date))))
+		 (first (funcall absolute .start-d))
+		 (more (- (funcall absolute (or .end-d .start-d)) first)))
+	    (mapcar
+	     (lambda (day)
+	       (cl-flet ((date (day)
+			   (pcase-let ((`(,month ,day ,year)
+					(calendar-gregorian-from-absolute day)))
+			     (format "%d %d %d" day month year))))
+		 `((day . ,day)
+		   (start-d . ,(date day))
+		   (end-d . ,(date (+ day more))))))
+	     (org-caldav--series-dates first .rrule-props last)))
+	(let* ((clock (or .clock (org-caldav--decode-local .start-d .start-t)))
+	       (start (org-caldav-ical-encode clock .zone))
+	       (length (when .end-t
+			 (time-subtract
+			  (encode-time (or .dtend-dec
+					   (org-caldav--decode-local
+					    (or .end-d .start-d) .end-t)))
+			  start))))
+	  (mapcar
+	   (lambda (day)
+	     (pcase-let* ((`(,month ,date ,year) (calendar-gregorian-from-absolute day))
+			  (time (org-caldav-ical-encode
+				 (append (seq-take clock 3) (list date month year nil -1 nil))
+				 .zone))
+			  (local (decode-time time))
+			  (end (when length (decode-time (time-add time length)))))
+	       `((day . ,day)
+		 (time . ,time)
+		 (start-d . ,(org-caldav-ical-date local))
+		 (start-t . ,(org-caldav-ical-time local))
+		 (end-d . ,(org-caldav-ical-date end))
+		 (end-t . ,(org-caldav-ical-time end)))))
+	   (org-caldav--series-dates (org-caldav--decoded-day clock)
+				     .rrule-props last)))))))
+
+(defun org-caldav--repeats-p (instance next rule)
+  "Return non-nil if an Org repeater for RULE leads from INSTANCE to NEXT."
+  (let-alist (list (cons 'a instance) (cons 'b next))
+    (and (equal .a.start-t .b.start-t)
+	 (equal .a.end-t .b.end-t)
+	 (equal .b.start-d (or .b.end-d .b.start-d))
+	 (pcase-let ((`(,unit . ,number) (org-caldav--rrule-interval rule))
+		     (`(,month ,day ,year) (org-caldav--convert-to-calendar .a.start-d))
+		     (to (org-caldav--convert-to-calendar .b.start-d)))
+	   (if (eq unit 'day)
+	       (= number (- (calendar-absolute-from-gregorian to)
+			    (calendar-absolute-from-gregorian (list month day year))))
+	     (and (= day (calendar-extract-day to))
+		  (= number (- (+ (* 12 (calendar-extract-year to))
+				  (calendar-extract-month to))
+			       (+ (* 12 year) month)))))))))
+
+(defun org-caldav--event-timestamps (event &optional exceptions exdates own)
+  "Return the Org timestamps of EVENT as a list of strings.
+EXCEPTIONS are its moved instances, and EXDATES the dates of the canceled
+ones.  All are as from `org-caldav-convert-event-or-todo--from-buffer'.
+
+An event that repeats until some time gets one timestamp for each
+instance.  One without an end gets a repeater, after a timestamp for each
+instance up to the last one that the repeater would get wrong.  This is
+one that was moved or canceled, or that has other local hours because
+clocks in the time zone of EVENT change on other days than here.
+Instances after `org-caldav--horizon' do not count.
+
+If OWN is non-nil, the entry comes from Org.  Its repeater then says how
+it repeats, so only EXCEPTIONS and EXDATES count."
+  (let-alist event
+    (let* ((rule .rrule-props)
+	   (bounded (org-caldav--rrule-bounded-p rule))
+	   (until (cadr (assq 'UNTIL rule)))
+	   (until-day (when until
+			(org-caldav--ical-day
+			 (org-caldav-ical-date-in-zone until .zone .zone))))
+	   (until-time (when (and until .start-t (> (length until) 8))
+			 (encode-time (org-caldav-ical-decode until nil .zone))))
+	   (changes (append (mapcar (lambda (exception)
+				      (cons (org-caldav--ical-day
+					     (alist-get 'recurrence-id exception))
+					    exception))
+				    exceptions)
+			    (mapcar (lambda (date) (list (org-caldav--ical-day date)))
+				    exdates)))
+	   (last-change (apply #'max 0 (mapcar #'car changes)))
+	   (instances
+	    (when (org-caldav--rrule-interval rule)
+	      (org-caldav--series
+	       event (cond (bounded until-day)
+			   (own last-change)
+			   (t (max last-change (org-caldav--horizon)))))))
+	   repeater timestamps)
+      (if bounded
+	  (setq instances
+		(seq-filter
+		 (lambda (instance)
+		   (cond (until-time
+			  (not (time-less-p until-time (alist-get 'time instance))))
+			 (until (<= (alist-get 'day instance) until-day))
+			 (t t)))
+		 instances))
+	;; From the end, drop the instances that the repeater gives.
+	(let ((rest (reverse instances)))
+	  (while (and (cdr rest)
+		      (> (alist-get 'day (cadr rest)) last-change)
+		      (org-caldav--repeats-p (cadr rest) (car rest) rule))
+	    (pop rest))
+	  (setq repeater (car rest)
+		instances (nreverse rest))))
+      (dolist (instance instances)
+	(let ((change (assq (alist-get 'day instance) changes)))
+	  ;; A canceled instance has no event.
+	  (when (or (null change) (cdr change))
+	    (let-alist (or (cdr change) instance)
+	      (push (org-caldav-create-time-range
+		     .start-d .start-t .end-d .end-t
+		     (and (eq instance (car instances)) (alist-get 'e-type event))
+		     (and (eq instance repeater) rule))
+		    timestamps)))))
+      (or (nreverse timestamps)
+	  (list (org-caldav-create-time-range
+		 .start-d .start-t .end-d .end-t .e-type rule))))))
 
 (defun org-caldav--replace-bare-timestamps (indent timestamps)
   "Replace the contiguous bare-timestamp block at point with TIMESTAMPS.
@@ -3718,7 +3663,9 @@ puts them in a plist."
 		   zone-map))
 	 (dt-dec (org-caldav-ical-decode dt-prop nil dt-zone)))
     (list 'event-property dt-prop
-          'zone dt-zone
+          'zone (if (string-suffix-p "Z" (or dt-prop "")) t dt-zone)
+          'clock (when (> (length dt-prop) 8)
+                   (org-caldav-ical-clock dt-prop))
           'decoded dt-dec
           'date (org-caldav-ical-date dt-dec)
           'time (org-caldav--datetime-to-colontime dt-dec e property))))
@@ -3740,6 +3687,7 @@ Returns a plist (:master ALIST :exceptions LIST :exdates LIST).
 `org-caldav-insert-org-event-or-todo').  :exceptions is a list of
 alists for VEVENT instances with RECURRENCE-ID (modified single
 instances).  :exdates is a list of cancelled-instance date strings.
+These dates are in the time zone of the main event, as YYYYMMDD.
 When there are no exceptions or exdates those keys are nil."
   (let ((decoded (decode-coding-region (point-min) (point-max) 'utf-8 t)))
     (erase-buffer)
@@ -3753,7 +3701,7 @@ When there are no exceptions or exdates those keys are nil."
          (all-elements (if is-todo
                            (org-caldav--icalendar--all-todos ical-list)
                          (org-caldav-ical-events ical-list)))
-         master-element exceptions-elements exdates)
+         master-element master-zone exceptions-elements exdates)
     ;; Classify VEVENTs: master (no RECURRENCE-ID) vs exception.
     (dolist (e all-elements)
       (if (org-caldav-ical-property e 'RECURRENCE-ID)
@@ -3762,11 +3710,15 @@ When there are no exceptions or exdates those keys are nil."
     ;; Fall back to first element if no master found.
     (unless master-element
       (setq master-element (car all-elements)))
+    (setq master-zone
+          (plist-get (org-caldav--event-date-plist master-element 'DTSTART zone-map)
+                     'zone))
     ;; Extract EXDATE from master (may be comma-separated or multiple props).
-    (when master-element
-      (let ((exdate-str (org-caldav-ical-property master-element 'EXDATE)))
-        (when exdate-str
-          (setq exdates (split-string exdate-str "," t "[ \t]+")))))
+    (pcase-let ((`(,_ ,params ,value) (assq 'EXDATE (nth 2 master-element))))
+      (dolist (date (split-string (or value "") "," t "[ \t]+"))
+        (push (org-caldav-ical-date-in-zone
+               date (org-caldav-ical-zone params zone-map) master-zone)
+              exdates)))
     (let ((master-alist
            (when master-element
              (org-caldav-convert-event-or-todo--from-element
@@ -3776,12 +3728,16 @@ When there are no exceptions or exdates those keys are nil."
                      (let ((alist (org-caldav-convert-event-or-todo--from-element
                                    is-todo zone-map e))
                            (recurrence-id
-                            (org-caldav-ical-property e 'RECURRENCE-ID)))
+                            (org-caldav-ical-date-in-zone
+                             (org-caldav-ical-property e 'RECURRENCE-ID)
+                             (org-caldav-ical-zone
+                              (org-caldav-ical-attributes e 'RECURRENCE-ID) zone-map)
+                             master-zone)))
                        (append alist `((recurrence-id . ,recurrence-id)))))
                    (nreverse exceptions-elements))))
       (list :master master-alist
             :exceptions exception-alists
-            :exdates exdates))))
+            :exdates (nreverse exdates)))))
 
 (defun org-caldav-convert-event-or-todo--from-element (is-todo zone-map e)
   "Convert event/todo from icalendar element E.
@@ -3792,6 +3748,8 @@ which can be fed into `org-caldav-insert-org-event-or-todo'."
           `((start-d . ,(plist-get dtstart-plist 'date))
             (start-t . ,(plist-get dtstart-plist 'time))
             (dtstart-dec . ,(plist-get dtstart-plist 'decoded))
+            (clock . ,(plist-get dtstart-plist 'clock))
+            (zone . ,(plist-get dtstart-plist 'zone))
             (summary . ,(icalendar--convert-string-for-import
 		         (or (org-caldav-ical-property e 'SUMMARY)
 		             "No Title")))
@@ -3852,6 +3810,7 @@ which can be fed into `org-caldav-insert-org-event-or-todo'."
 			  (org-caldav-ical-date dtend-1-dec)
 			start-d)))
 		(end-t . ,end-t)
+		(dtend-dec . ,(and end-t dtend-dec))
 		(location
 		 . ,(icalendar--convert-string-for-import
 		     (or (org-caldav-ical-property e 'LOCATION) "")))

@@ -26,6 +26,8 @@
 (declare-function icalendar-read-date-time "icalendar-parser" (s))
 (declare-function icalendar-recur-tz-set-zone "icalendar-recur"
                   (dt vtimezone &optional nonexistent))
+(declare-function icalendar-ast-node-meta-set "icalendar-ast" (node key value))
+(declare-function icalendar-recur-tz-decode-time "icalendar-recur" (ts vtimezone))
 (declare-function icalendar-unfolded-buffer-from-buffer "icalendar-parser" (buffer))
 
 (defun org-caldav-ical--raw-value (node)
@@ -38,9 +40,14 @@
     (with-current-buffer buffer
       (string-trim-right (buffer-substring-no-properties begin end) "\r?\n"))))
 
+(defun org-caldav-ical--vtimezone-p (zone)
+  "Return non-nil if ZONE is the syntax tree of a VTIMEZONE."
+  (eq (car-safe zone) 'icalendar-vtimezone))
+
 (defun org-caldav-ical--component (node)
   "Adapt syntax NODE to the importer's raw component representation.
-The fifth slot retains the syntax tree for VTIMEZONE interpretation."
+The fifth slot retains the syntax tree for VTIMEZONE interpretation.
+That of a VTIMEZONE has its text in the property `:org-caldav-text'."
   (let (properties children)
     (dolist (child (icalendar-ast-node-children node))
       (if (icalendar-component-node-p child)
@@ -61,6 +68,12 @@ The fifth slot retains the syntax tree for VTIMEZONE interpretation."
                                        "icalendar-" (symbol-name
                                                      (icalendar-ast-node-type child)))))
                       params (org-caldav-ical--raw-value child)) properties))))
+    (when (org-caldav-ical--vtimezone-p node)
+      (with-current-buffer (icalendar-ast-node-meta-get :buffer node)
+        (icalendar-ast-node-meta-set
+         node :org-caldav-text
+         (buffer-substring-no-properties (icalendar-ast-node-meta-get :begin node)
+                                         (icalendar-ast-node-meta-get :end node)))))
     (list (intern (upcase (string-remove-prefix
                            "icalendar-" (symbol-name (icalendar-ast-node-type node)))))
           nil (nreverse properties) (nreverse children) node)))
@@ -103,6 +116,67 @@ The fifth slot retains the syntax tree for VTIMEZONE interpretation."
   (let ((id (plist-get params 'TZID)))
     (and id (or (cdr (assoc id zones)) id))))
 
+(defvar org-caldav-ical--offsets (make-hash-table :test #'equal)
+  "Offsets from UTC that were found in VTIMEZONE components.
+Each key is the text of the component, and a clock time in seconds.")
+
+(defun org-caldav-ical--offset (zone clock)
+  "Return the offset from UTC of the VTIMEZONE ZONE when its clocks show CLOCK.
+CLOCK is in seconds, counted as if ZONE were UTC."
+  (let ((key (cons (icalendar-ast-node-meta-get :org-caldav-text zone) clock)))
+    (or (gethash key org-caldav-ical--offsets)
+        (puthash key
+                 (let ((datetime (decode-time clock t)))
+                   (setf (decoded-time-zone datetime) nil
+                         (decoded-time-dst datetime) -1)
+                   (- clock (time-convert
+                             (encode-time (icalendar-recur-tz-set-zone datetime zone))
+                             'integer)))
+                 org-caldav-ical--offsets))))
+
+(defun org-caldav-ical-encode (datetime zone)
+  "Return the Lisp time at which clocks in ZONE show the decoded DATETIME."
+  (let ((datetime (copy-sequence datetime)))
+    (if (not (org-caldav-ical--vtimezone-p zone))
+        (progn
+          (setf (decoded-time-dst datetime) -1
+                (decoded-time-zone datetime) zone)
+          (encode-time datetime))
+      (setf (decoded-time-dst datetime) nil
+            (decoded-time-zone datetime) t)
+      (let ((clock (time-convert (encode-time datetime) 'integer)))
+        (- clock
+           ;; Finding an offset takes milliseconds.  One that is the same
+           ;; at both ends of four weeks, or of a day, holds in between.
+           (or (cl-some (lambda (length)
+                          (let* ((from (* length (floor clock length)))
+                                 (offset (org-caldav-ical--offset zone from)))
+                            (and (= offset (org-caldav-ical--offset zone (+ from length)))
+                                 offset)))
+                        '(2419200 86400))
+               (org-caldav-ical--offset zone clock)))))))
+
+(defun org-caldav-ical-clock (text)
+  "Return the decoded time that clocks show at the date-time TEXT, in any zone."
+  (list (string-to-number (substring text 13 15)) (string-to-number (substring text 11 13))
+        (string-to-number (substring text 9 11)) (string-to-number (substring text 6 8))
+        (string-to-number (substring text 4 6)) (string-to-number (substring text 0 4))
+        nil -1 nil))
+
+(defun org-caldav-ical-date-in-zone (text zone other)
+  "Return the date, as YYYYMMDD, in the zone OTHER at the date-time TEXT in ZONE.
+A TEXT that is only a date stays as it is."
+  (if (or (= (length text) 8)
+          (and (or (eq zone other) (and (stringp zone) (equal zone other)))
+               (not (string-suffix-p "Z" text))))
+      (substring text 0 8)
+    (let ((time (encode-time (org-caldav-ical-decode text nil zone t))))
+      (format-time-string
+       "%Y%m%d" time
+       (if (org-caldav-ical--vtimezone-p other)
+           (decoded-time-zone (icalendar-recur-tz-decode-time time other))
+         other)))))
+
 (defun org-caldav-ical-decode (text &optional day-shift source-zone result-zone)
   "Decode TEXT, with DAY-SHIFT in SOURCE-ZONE, into RESULT-ZONE.
 UTC date-times override SOURCE-ZONE.  DATE values retain their calendar day."
@@ -118,11 +192,10 @@ UTC date-times override SOURCE-ZONE.  DATE values retain their calendar day."
                    (icalendar--decode-isodatetime text nil source-zone source-zone)))))
       (when day-shift
         (setq dt (decoded-time-add dt (make-decoded-time :day day-shift))))
-      (unless (string-suffix-p "Z" text)
-        (if (and (consp source-zone) (eq (car source-zone) 'icalendar-vtimezone))
-            (icalendar-recur-tz-set-zone dt source-zone)
-          (setf (decoded-time-zone dt) source-zone)))
-      (if date-only dt (decode-time (encode-time dt) result-zone))))))
+      (cond
+       (date-only dt)
+       ((string-suffix-p "Z" text) (decode-time (encode-time dt) result-zone))
+       (t (decode-time (org-caldav-ical-encode dt source-zone) result-zone)))))))
 
 (defun org-caldav-ical-date (datetime)
   "Format decoded DATETIME for the importer's space-separated diary dates."

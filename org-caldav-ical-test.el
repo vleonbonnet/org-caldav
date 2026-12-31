@@ -24,7 +24,7 @@
     (should (equal "Hello, world" (alist-get 'summary master)))
     (should (equal "First\n Second" (alist-get 'description master)))
     (should (equal "FREQ=DAILY;COUNT=2" (alist-get 'rrule master)))
-    (should (equal '("20261008T090000Z") (plist-get result :exdates)))
+    (should (equal '("20261008") (plist-get result :exdates)))
     (should (equal "boss@example.com" (plist-get attendees :organizer)))
     (should (equal "ACCEPTED" (plist-get attendees :my-partstat)))))
 

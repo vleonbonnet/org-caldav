@@ -1295,6 +1295,13 @@ SCHEDULED: <2026-01-20 Tue>
 :ID:\\s-+test-todo-tags
 :END:")))
 
+(defun org-caldav-test-timestamps (date rule &optional exceptions exdates)
+  "Return the timestamps of an event on DATE at 08:00 that repeats by RULE."
+  (org-caldav--event-timestamps
+   `((start-d . ,date) (start-t . "08:00") (end-d . ,date) (end-t . "08:30")
+     (rrule-props . ,(icalendar--split-value rule)))
+   exceptions exdates))
+
 (ert-deftest org-caldav-15-test-count-one-does-not-repeat ()
   (let ((rrule (icalendar--split-value "FREQ=DAILY;COUNT=1")))
     (should (org-caldav--rrule-bounded-p rrule))
@@ -1302,55 +1309,38 @@ SCHEDULED: <2026-01-20 Tue>
              (org-caldav-create-time-range
               "18 06 2026" "08:00" "18 06 2026" "08:30" "" rrule)
              "<2026-06-18 Thu 08:00-08:30>"))
-    (should-not
-     (org-caldav--rrule-additional-instances
-      "18 06 2026" "08:00" "08:30" rrule))))
+    (should (equal (org-caldav-test-timestamps "18 06 2026" "FREQ=DAILY;COUNT=1")
+                   '("<2026-06-18 Thu 08:00-08:30>")))))
 
 (ert-deftest org-caldav-16-test-count-expands-exactly ()
-  (let ((rrule (icalendar--split-value "FREQ=DAILY;COUNT=3")))
-    (should (equal
-             (org-caldav--rrule-additional-instances
-              "18 06 2026" "08:00" "08:30" rrule)
-             '("<2026-06-19 Fri 08:00-08:30>"
-               "<2026-06-20 Sat 08:00-08:30>")))))
+  (should (equal (org-caldav-test-timestamps "18 06 2026" "FREQ=DAILY;COUNT=3")
+                 '("<2026-06-18 Thu 08:00-08:30>"
+                   "<2026-06-19 Fri 08:00-08:30>"
+                   "<2026-06-20 Sat 08:00-08:30>"))))
 
 (ert-deftest org-caldav-17-test-count-and-until-use-first-bound ()
-  (let ((rrule (icalendar--split-value
-                "FREQ=DAILY;COUNT=5;UNTIL=20200620T235959Z")))
-    (should (equal
-             (org-caldav--rrule-additional-instances
-              "18 06 2020" "08:00" "08:30" rrule)
-             '("<2020-06-19 Fri 08:00-08:30>"
-               "<2020-06-20 Sat 08:00-08:30>")))))
+  (should (equal (org-caldav-test-timestamps
+                  "18 06 2020" "FREQ=DAILY;COUNT=5;UNTIL=20200620T235959Z")
+                 '("<2020-06-18 Thu 08:00-08:30>"
+                   "<2020-06-19 Fri 08:00-08:30>"
+                   "<2020-06-20 Sat 08:00-08:30>"))))
 
 (ert-deftest org-caldav-18-test-count-exceptions-remain-finite ()
-  (let* ((rrule (icalendar--split-value "FREQ=DAILY;COUNT=3"))
-         (master `((start-d . "18 06 2026")
-                   (start-t . "08:00")
-                   (end-t . "08:30")
-                   (rrule-props . ,rrule)))
-         (exception '((recurrence-id . "20260619T080000")
-                      (start-d . "19 06 2026")
-                      (start-t . "09:00")
-                      (end-t . "09:30"))))
-    (should (equal
-             (org-caldav--build-exception-aware-timestamps
-              master (list exception) nil)
-             '("<2026-06-18 Thu 08:00-08:30>"
-               "<2026-06-19 Fri 09:00-09:30>"
-               "<2026-06-20 Sat 08:00-08:30>")))))
+  (should (equal (org-caldav-test-timestamps
+                  "18 06 2026" "FREQ=DAILY;COUNT=3"
+                  '(((recurrence-id . "20260619T080000")
+                     (start-d . "19 06 2026")
+                     (start-t . "09:00")
+                     (end-t . "09:30"))))
+                 '("<2026-06-18 Thu 08:00-08:30>"
+                   "<2026-06-19 Fri 09:00-09:30>"
+                   "<2026-06-20 Sat 08:00-08:30>"))))
 
 (ert-deftest org-caldav-19-test-count-exdate-consumes-slot ()
-  (let* ((rrule (icalendar--split-value "FREQ=DAILY;COUNT=3"))
-         (master `((start-d . "18 06 2026")
-                   (start-t . "08:00")
-                   (end-t . "08:30")
-                   (rrule-props . ,rrule))))
-    (should (equal
-             (org-caldav--build-exception-aware-timestamps
-              master nil '("20260619T080000"))
-             '("<2026-06-18 Thu 08:00-08:30>"
-               "<2026-06-20 Sat 08:00-08:30>")))))
+  (should (equal (org-caldav-test-timestamps
+                  "18 06 2026" "FREQ=DAILY;COUNT=3" nil '("20260619T080000"))
+                 '("<2026-06-18 Thu 08:00-08:30>"
+                   "<2026-06-20 Sat 08:00-08:30>"))))
 
 (ert-deftest org-caldav-20-test-count-one-import-has-one-timestamp ()
   (with-temp-buffer
