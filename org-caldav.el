@@ -3005,17 +3005,22 @@ Returns buffer containing the ICS file."
 
 (defconst org-caldav--export-whole-regexp
   (rx (or (seq "<" (= 4 digit) "-" (= 2 digit) "-" (= 2 digit))
+	  (seq (or "SCHEDULED:" "DEADLINE:") (* blank) "[" (= 4 digit))
 	  "<%%(" (seq bol "%%(")
 	  "<<" "[fn:" "{{{" "src_" "call_"
 	  (seq bol (* blank) "#+" (or "include:" "call:" "begin_src"))))
-  "Text of an entry that can become an event, or that other entries use.")
+  "Text of an entry that can become an event, or that other entries use.
+Inactive timestamps are not in it, see `org-icalendar-with-timestamps'.")
 
 (defun org-caldav--export-headings ()
   "Return a vector with (BEG LEVEL META-END IMPORTED WHOLE) for each heading.
 META-END is the end of its planning line and property drawer.
 IMPORTED is non-nil in an event that came from the calendar, and
-WHOLE if `org-caldav--export-whole-regexp' matches in its entry."
+WHOLE if its entry can become an event, or if other entries use it."
   (let ((case-fold-search nil)
+	(regexp (if (memq org-icalendar-with-timestamps '(t inactive))
+		    (concat org-caldav--export-whole-regexp "\\|\\[[0-9]\\{4\\}-")
+		  org-caldav--export-whole-regexp))
 	headings)
     (goto-char (point-min))
     (while (re-search-forward org-outline-regexp-bol nil t)
@@ -3034,7 +3039,7 @@ WHOLE if `org-caldav--export-whole-regexp' matches in its entry."
       (dotimes (i (length headings))
 	(goto-char (nth 0 (aref headings i)))
 	(setf (nth 4 (aref headings i))
-	      (re-search-forward org-caldav--export-whole-regexp
+	      (re-search-forward regexp
 				 (if (< (1+ i) (length headings))
 				     (nth 0 (aref headings (1+ i)))
 				   (point-max))

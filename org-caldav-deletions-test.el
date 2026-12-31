@@ -895,6 +895,22 @@ CHILD is the UID of the new series.  There are other events as well."
                               :test #'equal))
           (should (= 2 (org-caldav-test-count (org-caldav-test-text inbox) "^\\[.*\\]$"))))))))
 
+;;; Entries from Org
+
+(ert-deftest org-caldav-deletions-export-inactive ()
+  "An entry with an inactive timestamp has an event if Org exports it."
+  (require 'ox-icalendar)
+  (dolist (with '(active t inactive))
+    (let ((org-icalendar-with-timestamps with)
+          (org-icalendar-use-scheduled '(event-if-not-todo)))
+      (org-caldav-deletions-test-both
+          (concat "* One\n:PROPERTIES:\n:ID: one\n:END:\n[2030-01-01 Tue 10:00-11:00]\n"
+                  "* Two\nSCHEDULED: [2030-01-02 Wed 10:00-11:00]\n:PROPERTIES:\n:ID: two\n:END:\n"
+                  "* Three\n:PROPERTIES:\n:ID: three\n:END:\n<2030-01-03 Thu 10:00-11:00>\n")
+        (sync #'org-caldav-sync)
+        (should (equal (mapcar (lambda (uid) (and (org-caldav-test-event uid) t)) '("one" "two" "three"))
+                       (list (not (eq with 'active)) t (not (eq with 'inactive)))))))))
+
 ;;; Several calendars
 
 (defun org-caldav-deletions-test-move (place calendars notes)
